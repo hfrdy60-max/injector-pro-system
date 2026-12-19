@@ -66,6 +66,7 @@ struct ProgramStage {
   uint16_t rpm;
   uint16_t pulseUs;
   uint32_t durationMs;
+  uint32_t pulseCount; // 0=continuous until duration; otherwise exact pulses per selected injector
 };
 
 struct ProgramData {
@@ -84,7 +85,7 @@ struct ManualSettings {
   uint8_t pumpPct = 50;
 };
 
-static const uint16_t PROGRAM_SCHEMA_VERSION = 1;
+static const uint16_t PROGRAM_SCHEMA_VERSION = 2;
 static const uint16_t NORMAL_RPM[12] = {
   800, 1500, 2500, 3500, 4500, 3000,
   2000, 1200, 4000, 2800, 1800, 1000
@@ -119,6 +120,9 @@ volatile uint8_t injMask = 0x0F;
 static bool injOpen[4] = {false, false, false, false};
 static uint32_t injNext[4] = {0, 0, 0, 0};
 static uint32_t injClose[4] = {0, 0, 0, 0};
+static volatile uint32_t injPulseTargetCount = 0;
+static volatile uint32_t injPulseDone[4] = {0, 0, 0, 0};
+static volatile bool injCountDone = false;
 static bool injStarted = false;
 static esp_timer_handle_t injTimer = nullptr;
 static portMUX_TYPE injMux = portMUX_INITIALIZER_UNLOCKED;
@@ -151,10 +155,13 @@ void stopAllOutputs() {
   portENTER_CRITICAL(&injMux);
   injRun = false;
   injStarted = false;
+  injPulseTargetCount = 0;
+  injCountDone = false;
   for (uint8_t i = 0; i < 4; ++i) {
     injOpen[i] = false;
     injNext[i] = 0;
     injClose[i] = 0;
+    injPulseDone[i] = 0;
   }
   portEXIT_CRITICAL(&injMux);
   injectorsOffRaw();
@@ -209,26 +216,47 @@ void IRAM_ATTR injectorTimerCallback(void *) {
         injStarted = true;
       }
 
+      bool countAllDone = injPulseTargetCount > 0;
       for (uint8_t i = 0; i < 4; ++i) {
         if (!((mask >> i) & 1)) {
           digitalWrite(INJ_PINS[i], LOW);
           injOpen[i] = false;
+          injNext[i] = 0;
           continue;
         }
         if (injOpen[i] && (int32_t)(now - injClose[i]) >= 0) {
           digitalWrite(INJ_PINS[i], LOW);
           injOpen[i] = false;
         }
-        if (!injOpen[i] && (int32_t)(now - injNext[i]) >= 0) {
+        if (!injOpen[i] && injNext[i] != 0 && (int32_t)(now - injNext[i]) >= 0) {
           digitalWrite(INJ_PINS[i], HIGH);
           injOpen[i] = true;
           injClose[i] = now + pulse;
-          injNext[i] += period;
-          if ((int32_t)(now - injNext[i]) > 0) injNext[i] = now + period;
+          ++injPulseDone[i];
+          if (injPulseTargetCount > 0 && injPulseDone[i] >= injPulseTargetCount) {
+            injNext[i] = 0;
+          } else {
+            injNext[i] += period;
+            if ((int32_t)(now - injNext[i]) > 0) injNext[i] = now + period;
+          }
+        }
+        if (injPulseTargetCount > 0 &&
+            (injPulseDone[i] < injPulseTargetCount || injOpen[i])) {
+          countAllDone = false;
         }
         const uint32_t nextEdge = injOpen[i] ? injClose[i] : injNext[i];
-        const int32_t delta = (int32_t)(nextEdge - now);
-        if (delta < minDelta) minDelta = delta;
+        if (nextEdge != 0) {
+          const int32_t delta = (int32_t)(nextEdge - now);
+          if (delta < minDelta) minDelta = delta;
+        }
+      }
+      if (countAllDone) {
+        for (uint8_t i = 0; i < 4; ++i) {
+          digitalWrite(INJ_PINS[i], LOW);
+          injOpen[i] = false;
+        }
+        injRun = false;
+        injCountDone = true;
       }
     }
     portEXIT_CRITICAL(&injMux);
@@ -245,7 +273,7 @@ void IRAM_ATTR injectorTimerCallback(void *) {
   esp_timer_start_once(injTimer, 20);
 }
 
-void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask) {
+void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask, uint32_t pulseCount) {
   if (!outputsReady() || !injTimer || (mask & 0x0F) == 0) return;
   // Stop only injector timing; keep the pump PWM set by the current stage.
   esp_timer_stop(injTimer);
@@ -260,6 +288,9 @@ void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask) {
   injPulseUs = pulseUs;
   injMask = mask & 0x0F;
   portENTER_CRITICAL(&injMux);
+  injPulseTargetCount = pulseCount;
+  injCountDone = false;
+  for (uint8_t i = 0; i < 4; ++i) injPulseDone[i] = 0;
   injStarted = false;
   injRun = true;
   portEXIT_CRITICAL(&injMux);
@@ -277,13 +308,14 @@ bool validateProgram(const ProgramData &p, String &why) {
     if (total > 3600000ULL) { why = "PROGRAM_DURATION"; return false; }
     if (s.pumpPct > 100) { why = "PUMP_PWM"; return false; }
     if (s.type == STAGE_PUMP) {
-      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0) { why = "PUMP_STAGE_FORMAT"; return false; }
+      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pulseCount != 0) { why = "PUMP_STAGE_FORMAT"; return false; }
     } else if (s.type == STAGE_INJECT) {
       if (s.rpm < 300 || s.rpm > 6500) { why = "RPM_RANGE"; return false; }
       if (s.pulseUs < 500 || s.pulseUs > 20000) { why = "PULSE_RANGE"; return false; }
       if ((s.mask & 0x0F) == 0 || (s.mask & 0xF0) != 0) { why = "INJECTOR_MASK"; return false; }
+      if (s.pulseCount > 100000UL) { why = "PULSE_COUNT"; return false; }
     } else if (s.type == STAGE_WAIT) {
-      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pumpPct != 0) { why = "WAIT_STAGE_FORMAT"; return false; }
+      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pumpPct != 0 || s.pulseCount != 0) { why = "WAIT_STAGE_FORMAT"; return false; }
     } else {
       why = "STAGE_TYPE";
       return false;
@@ -298,11 +330,11 @@ ProgramData makeNormalProgram() {
   p.schemaVersion = PROGRAM_SCHEMA_VERSION;
   p.programVersion = 1;
   p.stageCount = 13;
-  p.stages[0] = {STAGE_PUMP, 0, DEFAULT_PUMP_PWM, 0, 0, 0, NORMAL_PRIME_MS};
+  p.stages[0] = {STAGE_PUMP, 0, DEFAULT_PUMP_PWM, 0, 0, 0, NORMAL_PRIME_MS, 0};
   for (uint8_t i = 0; i < 12; ++i) {
     p.stages[i + 1] = {
       STAGE_INJECT, 0x0F, DEFAULT_PUMP_PWM, 0,
-      NORMAL_RPM[i], NORMAL_PULSE_US[i], NORMAL_STEP_MS
+      NORMAL_RPM[i], NORMAL_PULSE_US[i], NORMAL_STEP_MS, 0
     };
   }
   return p;
@@ -369,12 +401,14 @@ void applyStage(const ProgramStage &s) {
   if (!outputsReady()) { stopAllOutputs(); return; }
   setPumpPercent(s.pumpPct);
   if (s.type == STAGE_INJECT) {
-    startInjectorPulse(s.rpm, s.pulseUs, s.mask);
+    startInjectorPulse(s.rpm, s.pulseUs, s.mask, s.pulseCount);
   } else {
     if (injTimer) esp_timer_stop(injTimer);
     portENTER_CRITICAL(&injMux);
     injRun = false;
     injStarted = false;
+    injPulseTargetCount = 0;
+    injCountDone = false;
     portEXIT_CRITICAL(&injMux);
     injectorsOffRaw();
   }
@@ -402,7 +436,8 @@ void tickEngine() {
   const uint32_t elapsed = millis() - stageStartedAt;
   const ProgramStage &s = activeProgram.stages[currentStage];
   runRemainingMs = elapsed >= s.durationMs ? 0 : s.durationMs - elapsed;
-  if (elapsed >= s.durationMs) {
+  const bool countComplete = (s.type == STAGE_INJECT && s.pulseCount > 0 && injCountDone);
+  if (elapsed >= s.durationMs || countComplete) {
     stopAllOutputs();
     ++currentStage;
     if (currentStage >= activeProgram.stageCount) {
@@ -465,8 +500,13 @@ bool parseStageCsv(const String &csv, ProgramStage &s) {
   const int count = sscanf(csv.c_str(), "%u,%u,%u,%lu,%u,%u",
                            &type, &rpm, &pulse, &duration, &mask, &pump);
   if (count != 6 || type > 255 || rpm > 65535 || pulse > 65535 || mask > 255 || pump > 255) return false;
+  unsigned long pulseCount = 0;
+  const int countWithPulseCount = sscanf(csv.c_str(), "%u,%u,%u,%lu,%u,%u,%lu",
+                            &type, &rpm, &pulse, &duration, &mask, &pump, &pulseCount);
+  if (countWithPulseCount != 7 || type > 255 || rpm > 65535 || pulse > 65535 ||
+      mask > 255 || pump > 255 || pulseCount > 100000UL) return false;
   s = {(uint8_t)type, (uint8_t)mask, (uint8_t)pump, 0,
-       (uint16_t)rpm, (uint16_t)pulse, (uint32_t)duration};
+       (uint16_t)rpm, (uint16_t)pulse, (uint32_t)duration, (uint32_t)pulseCount};
   return true;
 }
 
@@ -510,7 +550,7 @@ ProgramData makeManualProgram() {
   const uint32_t duration = (uint32_t)constrain(server.arg("duration_sec").toInt(), 10, 900) * 1000UL;
   const uint8_t mask = constrain(server.arg("mask").toInt(), 1, 15);
   const uint8_t pump = constrain(server.arg("pump_pwm").toInt(), 0, 100);
-  p.stages[0] = {STAGE_INJECT, mask, pump, 0, rpm, pulse, duration};
+  p.stages[0] = {STAGE_INJECT, mask, pump, 0, rpm, pulse, duration, 0};
   return p;
 }
 
@@ -532,7 +572,7 @@ void handleStartRequest() {
     const uint32_t duration = (uint32_t)constrain(server.arg("duration_sec").toInt(), 5, 120) * 1000UL;
     const uint8_t mask = constrain(server.arg("mask").toInt(), 1, 15);
     const uint8_t pump = constrain(server.arg("pump_pwm").toInt(), 0, 100);
-    p.stages[0] = {STAGE_INJECT, mask, pump, 0, rpm, pulse, duration};
+    p.stages[0] = {STAGE_INJECT, mask, pump, 0, rpm, pulse, duration, 0};
   } else {
     sendJson(400, "{\"ok\":false,\"error\":\"UNKNOWN_MODE\"}");
     return;
