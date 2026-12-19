@@ -22,10 +22,10 @@
 - Gradle 9.6.0
 - Android Gradle Plugin 9.4.0
 - Kotlin Compose compiler plugin 2.5.0
-- Compose BOM 2026.09.00
-- Activity Compose 1.13.0
+- Compose BOM 2026.03.00
+- Activity Compose 1.11.0
 
-پروژه را در Android Studio سازگار با AGP 9.4 باز کن و Sync Gradle را اجرا کن. اگر Android Studio از wrapper پرسید، wrapper را برای Gradle 9.6.0 بساز. سورس این مخزن در این مرحله APK آماده ندارد.
+پروژه را در Android Studio سازگار با AGP 9.4 باز کن و Sync Gradle را اجرا کن. اگر Android Studio از wrapper پرسید، wrapper را برای Gradle 9.6.0 بساز. ساخت APK آزمایشی Debug در GitHub Actions موفق شده است. فایل artifact با نام `injector-pro-debug-apk` در بخش Actions مخزن قابل دریافت است؛ این APK نسخه Debug است، نه نسخه انتشار امضاشده.
 
 ## ذخیره‌سازی
 - برنامه معمولی در این نسخه روی گوشی با SharedPreferences ذخیره می‌شود.
