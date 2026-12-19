@@ -112,6 +112,7 @@ uint32_t runRemainingMs = 0;
 bool smartRun = false;
 uint32_t lastHeartbeatAt = 0;
 String faultText = "NONE";
+bool stopUiPending = false;
 
 volatile bool injRun = false;
 volatile uint32_t injRpm = 1000;
@@ -598,7 +599,7 @@ void handleStopRequest() {
   stopAllOutputs();
   runState = RUN_IDLE;
   smartRun = false;
-  screen = SCREEN_MODE;
+  stopUiPending = true;
   faultText = "STOPPED_BY_USER";
   sendJson(200, "{\"ok\":true,\"state\":\"STOPPED\"}");
 }
@@ -1102,6 +1103,10 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  if (stopUiPending) {
+    screen = SCREEN_MODE;
+    stopUiPending = false;
+  }
   handleUiInput();
   tickEngine();
 
