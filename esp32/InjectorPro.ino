@@ -720,17 +720,15 @@ void drawModeScreen() {
   display.clearDisplay();
   drawModeName(selectedMode, 0);
   display.drawFastHLine(0, 17, 128, WHITE);
-  const char *actions[3] = {"START", "DETAILS / EDIT", "BACK"};
+  const FaImg *actions[3] = {&FA_W_START, &FA_T_CUSTOM, &FA_S_BACK};
   for (uint8_t i = 0; i < 3; ++i) {
     const int y = 21 + i * 14;
     if (selectedAction == i) display.fillRect(0, y - 1, 128, 13, WHITE);
-    display.setTextColor(selectedAction == i ? BLACK : WHITE);
-    display.setCursor(4, y + 2);
-    display.print(actions[i]);
+    drawFa(*actions[i], 124, y, selectedAction == i ? BLACK : WHITE);
   }
   display.setTextColor(WHITE);
   display.setCursor(0, 59);
-  display.print("KNOB: SELECT  OK: ENTER");
+  display.print("ENC:MOVE OK:SELECT");
   display.display();
 }
 
@@ -738,19 +736,16 @@ void drawNormalSteps() {
   display.clearDisplay();
   drawModeName(0, 0);
   display.drawFastHLine(0, 17, 128, WHITE);
-  display.setCursor(2, 22);
-  display.print("STEP ");
-  display.print(selectedStep + 1);
+  drawFa(FA_C_STEPS, 124, 22);
+  drawNumber(3, 25, selectedStep + 1);
+  display.setCursor(22, 25);
   display.print("/12");
-  display.setCursor(2, 34);
-  display.print("RPM: ");
-  display.print(NORMAL_RPM[selectedStep]);
-  display.setCursor(2, 46);
-  display.print("PULSE: ");
-  display.print(NORMAL_PULSE_US[selectedStep]);
-  display.print(" us");
-  display.setCursor(2, 58);
-  display.print("20s / KNOB:NEXT BACK");
+  drawFa(FA_L_RPM, 124, 38);
+  drawNumber(3, 41, NORMAL_RPM[selectedStep]);
+  drawFa(FA_L_PULSE, 124, 50);
+  drawNumber(3, 53, NORMAL_PULSE_US[selectedStep]);
+  display.setCursor(48, 53);
+  display.print("us");
   display.display();
 }
 
@@ -758,20 +753,16 @@ void drawManual() {
   display.clearDisplay();
   drawModeName(1, 0);
   display.drawFastHLine(0, 17, 128, WHITE);
-  const char *labels[4] = {"RPM", "PULSE us", "TIME sec", "PUMP %"};
+  const FaImg *labels[4] = {&FA_L_RPM, &FA_L_PULSE, &FA_C_TIMES, &FA_L_PUMP};
   const uint16_t values[4] = {manualCfg.rpm, manualCfg.pulseUs, manualCfg.durationSec, manualCfg.pumpPct};
-  for (uint8_t i = 0; i < 4; ++i) {
-    const int y = 20 + i * 10;
-    if (manualField == i) display.fillRect(0, y - 1, 128, 10, WHITE);
-    display.setTextColor(manualField == i ? BLACK : WHITE);
-    display.setCursor(2, y);
-    display.print(labels[i]);
-    display.setCursor(82, y);
-    display.print(values[i]);
-  }
+  drawFa(*labels[manualField], 124, 23);
+  display.setTextSize(2);
   display.setTextColor(WHITE);
+  display.setCursor(4, 43);
+  display.print(values[manualField]);
+  display.setTextSize(1);
   display.setCursor(0, 60);
-  display.print("KNOB:VALUE  SW:FIELD  OK:START");
+  display.print("ENC:VALUE SW:FIELD OK:START");
   display.display();
 }
 
@@ -779,18 +770,16 @@ void drawFlowValues() {
   display.clearDisplay();
   drawModeName(2, 0);
   display.drawFastHLine(0, 17, 128, WHITE);
-  display.setCursor(2, 21);
-  display.print("Injector ");
-  display.print(flowChannel + 1);
-  display.print(" / 4");
-  display.setCursor(2, 34);
-  display.print("Volume: ");
-  drawNumber1(54, 34, flowVolumeTenthMl[flowChannel]);
-  display.print(" mL");
-  display.setCursor(2, 49);
-  display.print("4000RPM 5000us 15s");
-  display.setCursor(2, 60);
-  display.print("KNOB:VOL SW:NEXT OK:SAVE");
+  drawFa(FA_L_INJ, 124, 22);
+  drawNumber(3, 25, flowChannel + 1);
+  display.setCursor(21, 25);
+  display.print("/4");
+  drawFa(FA_C_TIMES, 124, 38);
+  drawNumber1(4, 41, flowVolumeTenthMl[flowChannel]);
+  display.setCursor(42, 44);
+  display.print("mL");
+  display.setCursor(0, 60);
+  display.print("ENC:VOL SW:NEXT OK:SAVE");
   display.display();
 }
 
@@ -804,27 +793,27 @@ void drawLeakScreen(uint8_t phase) {
     display.print("P1: ");
     drawPressure(40, 27, pressureP1);
     display.setCursor(2, 45);
-    display.print("Gauge reading, bar");
+    display.print("bar - manual gauge");
     display.setCursor(2, 59);
-    display.print("KNOB:SET   OK:START 10s");
+    display.print("ENC:SET OK:START");
   } else if (phase == 1) {
     display.setCursor(2, 26);
-    display.print("HOLD TIME");
+    display.print("10s HOLD");
     display.setTextSize(2);
     display.setCursor(49, 39);
     display.print((leakRemainingMs + 999) / 1000);
     display.setTextSize(1);
     display.setCursor(2, 59);
-    display.print("PUMP / INJ OUTPUTS OFF");
+    display.print("ALL OUTPUTS OFF");
   } else if (phase == 2) {
     drawFa(NC_P2, 124, 22);
     display.setCursor(2, 27);
     display.print("P2: ");
     drawPressure(40, 27, pressureP2);
     display.setCursor(2, 45);
-    display.print("Gauge reading, bar");
+    display.print("bar - manual gauge");
     display.setCursor(2, 59);
-    display.print("KNOB:SET   OK:RESULT");
+    display.print("ENC:SET OK:RESULT");
   } else {
     const int drop = max(0, (int)pressureP1 - (int)pressureP2);
     display.setCursor(2, 22);
@@ -841,20 +830,20 @@ void drawLeakScreen(uint8_t phase) {
 void drawRunScreen() {
   display.clearDisplay();
   drawTitle("RUN");
-  display.setCursor(2, 18);
-  display.print("STAGE ");
-  display.print(currentStage + 1);
+  drawFa(FA_C_STEPS, 124, 18);
+  drawNumber(3, 21, currentStage + 1);
+  display.setCursor(22, 21);
   display.print("/");
   display.print(activeProgram.stageCount);
-  display.setCursor(2, 31);
-  display.print("REMAIN ");
-  display.print((runRemainingMs + 999) / 1000);
-  display.print(" sec");
-  display.setCursor(2, 44);
-  display.print("PUMP ");
-  display.print(activeProgram.stages[currentStage].pumpPct);
+  drawFa(FA_L_REMAIN, 124, 33);
+  drawNumber(3, 36, (runRemainingMs + 999) / 1000);
+  display.setCursor(28, 36);
+  display.print("s");
+  drawFa(FA_L_PUMP, 124, 48);
+  drawNumber(3, 51, activeProgram.stages[currentStage].pumpPct);
+  display.setCursor(20, 51);
   display.print("%");
-  display.setCursor(2, 58);
+  display.setCursor(0, 60);
   display.print("BACK: STOP");
   display.display();
 }
@@ -863,15 +852,14 @@ void drawLockedScreen() {
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(WHITE);
-  display.setCursor(5, 6);
-  display.print("OUTPUTS LOCKED");
+  drawFaCenter(FA_M_STOPPED, 4);
   display.drawFastHLine(0, 18, 128, WHITE);
   display.setCursor(2, 25);
-  display.print("Pin map / E-STOP /");
+  display.print("PIN / E-STOP / R CHECK");
   display.setCursor(2, 37);
-  display.print("resistance circuit not");
+  display.print("NOT CONFIRMED");
   display.setCursor(2, 49);
-  display.print("confirmed. No output.");
+  display.print("POWER OUTPUTS DISABLED");
   display.setCursor(2, 60);
   display.print("BACK: RETURN");
   display.display();
