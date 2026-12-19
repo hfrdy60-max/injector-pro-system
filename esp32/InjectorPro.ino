@@ -680,6 +680,8 @@ void handleStartRequest() {
     sendJson(code, "{\"ok\":false,\"error\":\"" + faultText + "\"}");
     return;
   }
+  screen = SCREEN_RUN;
+  showCurrentScreen();
   sendJson(200, "{\"ok\":true,\"state\":\"RUNNING\"}");
 }
 
