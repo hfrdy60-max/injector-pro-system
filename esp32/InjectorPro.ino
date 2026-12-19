@@ -1,6 +1,7 @@
 /*
  * INJECTOR PRO - Standalone V5-style firmware
  * Four functions: NORMAL WASH, MANUAL WASH, FLOW TEST, LEAK TEST
+ * This branch is standalone; Wi-Fi / phone control is intentionally excluded.
  * Target: ESP32 DevKit V1 / Arduino-ESP32 Core 3.x
  *
  * Relay topology:
