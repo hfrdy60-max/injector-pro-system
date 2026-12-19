@@ -20,6 +20,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <esp_timer.h>
+#include <math.h>
 
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
 #error "This firmware requires Arduino-ESP32 Core 3.x."
@@ -185,10 +186,12 @@ struct ManualSettings {
 } manualCfg;
 
 // ------------------------ PROGRAM ENGINE ------------------------
-static constexpr uint8_t MAX_STAGES = 20;
+static constexpr uint8_t MAX_STAGES = 22;
 static constexpr uint8_t STAGE_PUMP = 1;
 static constexpr uint8_t STAGE_INJECT = 2;
 static constexpr uint8_t STAGE_WAIT = 3;
+static constexpr uint8_t STAGE_DRAIN = 4;
+static constexpr uint32_t DRAIN_MS = 2000UL;
 static constexpr uint16_t NORMAL_RPM[12] = {
   800, 1500, 2500, 3500, 4500, 3000,
   2000, 1200, 4000, 2800, 1800, 1000
@@ -413,6 +416,11 @@ bool validateProgram(const ProgramData &p, String &why) {
         why = "STAGE_FORMAT";
         return false;
       }
+    } else if (s.type == STAGE_DRAIN) {
+      if (s.rpm || s.pulseUs || !s.mask || s.pumpPct || s.pulseCount) {
+        why = "DRAIN_STAGE_FORMAT";
+        return false;
+      }
     } else if (s.type == STAGE_INJECT) {
       if (s.rpm < 300U || s.rpm > 6500U ||
           s.pulseUs < 500U || s.pulseUs > 20000U ||
@@ -441,6 +449,13 @@ void applyStage(const ProgramStage &s) {
     faultText = "OUTPUTS_LOCKED";
     return;
   }
+  if (s.type == STAGE_DRAIN) {
+    pumpOffRaw();
+    digitalWrite(PIN_RAIL, HIGH); // V5-style 2s rail bleed with pump OFF.
+    for (uint8_t i = 0; i < 4; ++i)
+      digitalWrite(INJ_PINS[i], (s.mask & (1U << i)) ? HIGH : LOW);
+    return;
+  }
   setPumpPercent(s.pumpPct);
   if (s.type == STAGE_PUMP) {
     injectorsOffRaw();
@@ -461,7 +476,8 @@ bool startProgram(const ProgramData &p, bool flowMode) {
   }
   bool needsPower = false;
   for (uint8_t i = 0; i < p.stageCount; ++i) {
-    if (p.stages[i].type == STAGE_PUMP || p.stages[i].type == STAGE_INJECT)
+    if (p.stages[i].type == STAGE_PUMP || p.stages[i].type == STAGE_INJECT ||
+        p.stages[i].type == STAGE_DRAIN)
       needsPower = true;
   }
   if (needsPower && !outputsReady()) {
@@ -471,7 +487,8 @@ bool startProgram(const ProgramData &p, bool flowMode) {
 
   activeProgram = p;
   for (uint8_t i = 0; i < activeProgram.stageCount; ++i) {
-    if (activeProgram.stages[i].type == STAGE_INJECT)
+    if (activeProgram.stages[i].type == STAGE_INJECT ||
+        activeProgram.stages[i].type == STAGE_DRAIN)
       activeProgram.stages[i].mask &= healthyInjectorMask;
   }
   for (uint8_t i = 0; i < activeProgram.stageCount; ++i) {
@@ -527,7 +544,7 @@ void tickEngine() {
 // ------------------------ PROGRAM PROFILES ------------------------
 ProgramData makeNormalProgram() {
   ProgramData p = {};
-  p.stageCount = 13;
+  p.stageCount = 14;
   p.stages[0] = {STAGE_PUMP, 0, 50, 0, 0, 0, NORMAL_PRIME_MS, 0};
   for (uint8_t i = 0; i < 12; ++i) {
     p.stages[i + 1] = {
@@ -535,30 +552,35 @@ ProgramData makeNormalProgram() {
       NORMAL_RPM[i], NORMAL_PULSE_US[i], NORMAL_STEP_MS, 0
     };
   }
+  p.stages[13] = {STAGE_DRAIN, 0x0F, 0, 0, 0, 0, DRAIN_MS, 0};
   return p;
 }
 
 ProgramData makeFlowProgram() {
   ProgramData p = {};
-  p.stageCount = 5U * FLOW_CYCLES;
-  for (uint8_t i = 0; i < p.stageCount; ++i) {
+  p.stageCount = 2U + (5U * FLOW_CYCLES);
+  p.stages[0] = {STAGE_PUMP, 0, 50, 0, 0, 0, NORMAL_PRIME_MS, 0};
+  for (uint8_t i = 0; i < (5U * FLOW_CYCLES); ++i) {
     const uint8_t k = i % 5U;
-    p.stages[i] = {
+    p.stages[i + 1] = {
       STAGE_INJECT, 0x0F, 50, 0,
       FLOW_RPM[k], FLOW_PULSE_US[k], FLOW_STEP_MS, 0
     };
   }
+  p.stages[p.stageCount - 1] = {STAGE_DRAIN, 0x0F, 0, 0, 0, 0, DRAIN_MS, 0};
   return p;
 }
 
 ProgramData makeManualProgram() {
   ProgramData p = {};
-  p.stageCount = 1;
-  p.stages[0] = {
+  p.stageCount = 3;
+  p.stages[0] = {STAGE_PUMP, 0, manualCfg.pumpPct, 0, 0, 0, NORMAL_PRIME_MS, 0};
+  p.stages[1] = {
     STAGE_INJECT, 0x0F, manualCfg.pumpPct, 0,
     manualCfg.rpm, manualCfg.pulseUs,
     (uint32_t)manualCfg.durationSec * 1000UL, 0
   };
+  p.stages[2] = {STAGE_DRAIN, 0x0F, 0, 0, 0, 0, DRAIN_MS, 0};
   return p;
 }
 
@@ -805,6 +827,7 @@ void drawRunScreen() {
   const ProgramStage &s = activeProgram.stages[currentStage];
   if (s.type == STAGE_PUMP) display.print("PUMP PRIME");
   else if (s.type == STAGE_WAIT) display.print("PRESSURE HOLD");
+  else if (s.type == STAGE_DRAIN) display.print("PRESSURE BLEED");
   else {
     display.print(s.rpm);
     display.print(" RPM / ");
@@ -998,7 +1021,7 @@ void handleUiInput() {
         if (selectedMode == 0) screen = SCREEN_NORMAL;
         else if (selectedMode == 1) { manualField = 0; screen = SCREEN_MANUAL; }
         else if (selectedMode == 2) screen = SCREEN_FLOW;
-        else { pressureP1X100 = 500; screen = SCREEN_LEAK_P1; }
+        else { pressureP1X100 = 500; pressureP2X100 = 500; screen = SCREEN_LEAK_P1; }
       }
       if (back) screen = SCREEN_HOME;
       break;
@@ -1024,6 +1047,7 @@ void handleUiInput() {
         if (manualField < 3) ++manualField;
         else {
           manualField = 0;
+          saveManualSettings();
           runResistanceCheck(1);
         }
       }
