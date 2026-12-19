@@ -1,0 +1,596 @@
+package com.hfrdy60.injectorpro
+
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MaterialTheme { InjectorRoot() } }
+    }
+}
+
+private data class UiStage(
+    val rpm: Int,
+    val pulseUs: Int,
+    val seconds: Int,
+    val pumpPct: Int = 50,
+    val mask: Int = 15
+)
+
+private enum class Mode(val key: String, val title: String, val description: String) {
+    NORMAL("normal", "معمولی", "برنامه چندمرحله‌ای شستشو"),
+    MANUAL("manual", "دستی", "تنظیم دور، عرض پالس و مدت اجرا"),
+    FLOW("flow", "تست دبی", "ثبت حجم خروجی چهار انژکتور"),
+    LEAK("leak", "تست نشتی", "مقایسه دو قرائت دستی گیج")
+}
+
+private fun defaultNormalStages(): List<UiStage> {
+    val rpm = listOf(800, 1500, 2500, 3500, 4500, 3000, 2000, 1200, 4000, 2800, 1800, 1000)
+    val pulse = listOf(2500, 3000, 3800, 4600, 5400, 4200, 3400, 2800, 5000, 4000, 3200, 2600)
+    return rpm.indices.map { UiStage(rpm[it], pulse[it], 20) }
+}
+
+private fun loadStages(context: android.content.Context): List<UiStage> {
+    val raw = context.getSharedPreferences("injector_pro", 0).getString("normal_steps", null)
+        ?: return defaultNormalStages()
+    return try {
+        val array = JSONArray(raw)
+        if (array.length() !in 1..15) return defaultNormalStages()
+        (0 until array.length()).map { i ->
+            val item = array.getJSONObject(i)
+            UiStage(
+                rpm = item.optInt("rpm", 1500).coerceIn(300, 6500),
+                pulseUs = item.optInt("pulse", 3000).coerceIn(500, 20000),
+                seconds = item.optInt("seconds", 20).coerceIn(1, 900),
+                pumpPct = item.optInt("pump", 50).coerceIn(0, 100),
+                mask = item.optInt("mask", 15).coerceIn(1, 15)
+            )
+        }
+    } catch (_: Exception) {
+        defaultNormalStages()
+    }
+}
+
+private fun saveStages(context: android.content.Context, stages: List<UiStage>) {
+    val array = JSONArray()
+    stages.forEach { stage ->
+        array.put(JSONObject().apply {
+            put("rpm", stage.rpm)
+            put("pulse", stage.pulseUs)
+            put("seconds", stage.seconds)
+            put("pump", stage.pumpPct)
+            put("mask", stage.mask)
+        })
+    }
+    context.getSharedPreferences("injector_pro", 0)
+        .edit().putString("normal_steps", array.toString()).apply()
+}
+
+private class InjectorApi {
+    private val io = Executors.newSingleThreadExecutor()
+    private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile var baseUrl: String = "http://192.168.4.1"
+    private var heartbeatTask: ScheduledFuture<*>? = null
+
+    fun get(path: String, callback: (Boolean, String) -> Unit) =
+        request("GET", path, emptyMap(), callback)
+
+    fun post(path: String, values: Map<String, String>, callback: (Boolean, String) -> Unit) =
+        request("POST", path, values, callback)
+
+    private fun request(
+        method: String,
+        path: String,
+        values: Map<String, String>,
+        callback: (Boolean, String) -> Unit
+    ) {
+        io.execute {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+                    requestMethod = method
+                    connectTimeout = 1800
+                    readTimeout = 2200
+                    useCaches = false
+                    setRequestProperty("Accept", "application/json")
+                    if (method == "POST") {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                        val body = values.entries.joinToString("&") { entry ->
+                            encode(entry.key) + "=" + encode(entry.value)
+                        }
+                        outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    }
+                }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val response = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                main.post { callback(code in 200..299, "HTTP " + code + "  " + response) }
+            } catch (e: Exception) {
+                val detail = e.message ?: "خطای شبکه"
+                main.post { callback(false, "ارتباط برقرار نشد: " + detail) }
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    fun startHeartbeat() {
+        if (heartbeatTask != null) return
+        heartbeatTask = heartbeatExecutor.scheduleAtFixedRate({
+            requestRaw("/api/heartbeat")
+        }, 0, 1, TimeUnit.SECONDS)
+    }
+
+    fun stopHeartbeat() {
+        heartbeatTask?.cancel(true)
+        heartbeatTask = null
+    }
+
+    private fun requestRaw(path: String) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 1000
+                readTimeout = 1000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                outputStream.use { it.write(ByteArray(0)) }
+            }
+            connection.responseCode
+        } catch (_: Exception) {
+            // The ESP32 must stop outputs itself if heartbeats disappear.
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    fun uploadNormal(stages: List<UiStage>, callback: (Boolean, String) -> Unit) {
+        val values = linkedMapOf(
+            "schema_version" to "1",
+            "version" to "1",
+            "program_id" to "0",
+            "stage_count" to (stages.size + 1).toString()
+        )
+        values["stage0"] = "1,0,0,10000,0,50"
+        stages.forEachIndexed { index, stage ->
+            val n = index + 1
+            values["stage" + n] =
+                "2," + stage.rpm + "," + stage.pulseUs + "," + (stage.seconds * 1000) + "," + stage.mask + "," + stage.pumpPct
+        }
+        post("/api/program", values, callback)
+    }
+
+    fun startMode(mode: Mode, params: Map<String, String>, callback: (Boolean, String) -> Unit) {
+        post("/api/heartbeat", emptyMap()) { hbOk, hbMessage ->
+            if (!hbOk) callback(false, hbMessage)
+            else post("/api/start", params + ("mode" to mode.key), callback)
+        }
+    }
+
+    fun stop(callback: (Boolean, String) -> Unit) {
+        stopHeartbeat()
+        post("/api/stop", emptyMap(), callback)
+    }
+
+    fun close() {
+        stopHeartbeat()
+        io.shutdownNow()
+        heartbeatExecutor.shutdownNow()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun InjectorRoot() {
+    val context = LocalContext.current
+    val api = remember { InjectorApi() }
+    DisposableEffect(api) { onDispose { api.close() } }
+
+    var tab by remember { mutableIntStateOf(0) }
+    var selectedMode by remember { mutableStateOf(Mode.NORMAL) }
+    var message by remember { mutableStateOf("دستگاه هنوز متصل نشده است.") }
+    var connected by remember { mutableStateOf(false) }
+    var healthText by remember { mutableStateOf("برای بررسی، گوشی را به Wi-Fi دستگاه متصل کن.") }
+    var deviceIp by remember { mutableStateOf("192.168.4.1") }
+
+    val normalStages = remember {
+        mutableStateListOf<UiStage>().apply { addAll(loadStages(context)) }
+    }
+
+    var manualRpm by remember { mutableStateOf("1500") }
+    var manualPulse by remember { mutableStateOf("3000") }
+    var manualSeconds by remember { mutableStateOf("60") }
+    var manualPump by remember { mutableStateOf("50") }
+    var flowRpm by remember { mutableStateOf("4000") }
+    var flowPulse by remember { mutableStateOf("5000") }
+    var flowSeconds by remember { mutableStateOf("15") }
+    val flowVolumes = remember { mutableStateListOf("0.0", "0.0", "0.0", "0.0") }
+    var leakP1 by remember { mutableStateOf("3.00") }
+    var leakP2 by remember { mutableStateOf("3.00") }
+    var leakTimer by remember { mutableStateOf(false) }
+    var leakRemaining by remember { mutableIntStateOf(10) }
+
+    LaunchedEffect(leakTimer) {
+        if (leakTimer) {
+            leakRemaining = 10
+            repeat(10) {
+                delay(1000)
+                leakRemaining = 9 - it
+            }
+            leakTimer = false
+        }
+    }
+
+    val pageTitle = when (tab) {
+        0 -> "INJECTOR PRO"
+        1 -> selectedMode.title
+        2 -> "برنامه‌ساز"
+        else -> "اتصال دستگاه"
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Scaffold(
+            topBar = { TopAppBar(title = { Text(pageTitle) }) },
+            bottomBar = {
+                NavigationBar {
+                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("⌂") }, label = { Text("خانه") })
+                    NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("≡") }, label = { Text("برنامه‌ساز") })
+                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁") }, label = { Text("دستگاه") })
+                }
+            }
+        ) { padding ->
+            when (tab) {
+                0 -> HomeScreen(
+                    connected = connected,
+                    message = message,
+                    onSelect = { selectedMode = it; tab = 1 }
+                )
+                1 -> ModeScreen(
+                    mode = selectedMode,
+                    message = message,
+                    manualRpm = manualRpm, onManualRpm = { manualRpm = it },
+                    manualPulse = manualPulse, onManualPulse = { manualPulse = it },
+                    manualSeconds = manualSeconds, onManualSeconds = { manualSeconds = it },
+                    manualPump = manualPump, onManualPump = { manualPump = it },
+                    flowRpm = flowRpm, onFlowRpm = { flowRpm = it },
+                    flowPulse = flowPulse, onFlowPulse = { flowPulse = it },
+                    flowSeconds = flowSeconds, onFlowSeconds = { flowSeconds = it },
+                    flowVolumes = flowVolumes,
+                    leakP1 = leakP1, onLeakP1 = { leakP1 = it },
+                    leakP2 = leakP2, onLeakP2 = { leakP2 = it },
+                    leakTimer = leakTimer,
+                    leakRemaining = leakRemaining,
+                    onStartLeakTimer = { leakTimer = true },
+                    onStart = { mode, params ->
+                        if (!connected) {
+                            message = "ابتدا از زبانه دستگاه به INJECTOR-PRO وصل شو."
+                        } else if (mode == Mode.NORMAL) {
+                            api.uploadNormal(normalStages) { ok, response ->
+                                if (ok) api.startMode(mode, params) { startOk, startResponse ->
+                                    message = if (startOk) "فرمان شروع ارسال شد. " + startResponse
+                                              else "شروع رد شد: " + startResponse
+                                } else message = "ذخیره برنامه ناموفق بود: " + response
+                            }
+                        } else {
+                            api.startMode(mode, params) { ok, response ->
+                                message = if (ok) "فرمان شروع ارسال شد. " + response
+                                          else "شروع رد شد: " + response
+                            }
+                        }
+                    },
+                    onBack = { tab = 0 }
+                )
+                2 -> ProgramEditor(
+                    stages = normalStages,
+                    onChange = { index, updated -> normalStages[index] = updated },
+                    onAdd = { if (normalStages.size < 15) normalStages.add(UiStage(1200, 3000, 20)) },
+                    onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
+                    onMove = { index, direction ->
+                        val next = index + direction
+                        if (next in normalStages.indices) {
+                            val item = normalStages.removeAt(index)
+                            normalStages.add(next, item)
+                        }
+                    },
+                    onSave = {
+                        saveStages(context, normalStages)
+                        message = "برنامه روی گوشی ذخیره شد."
+                    },
+                    onUpload = {
+                        if (!connected) message = "ابتدا دستگاه را متصل کن."
+                        else api.uploadNormal(normalStages) { ok, response ->
+                            message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
+                                      else "ارسال ناموفق بود: " + response
+                        }
+                    },
+                    message = message
+                )
+                else -> DeviceScreen(
+                    connected = connected,
+                    ip = deviceIp,
+                    onIp = { deviceIp = it },
+                    status = healthText,
+                    message = message,
+                    onConnect = {
+                        api.stopHeartbeat()
+                        api.baseUrl = "http://" + deviceIp.trim()
+                        api.get("/api/health") { ok, response ->
+                            connected = ok
+                            healthText = response
+                            message = if (ok) "دستگاه شناسایی شد." else response
+                            if (ok) api.startHeartbeat()
+                        }
+                    },
+                    onDisconnect = {
+                        api.stopHeartbeat()
+                        connected = false
+                        message = "Heartbeat متوقف شد. در حالت Smart خروجی باید پس از timeout خاموش شود."
+                    },
+                    onStop = {
+                        api.stop { ok, response ->
+                            message = if (ok) "توقف ارسال شد. " + response else response
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> Unit) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("وضعیت اتصال", style = MaterialTheme.typography.titleMedium)
+                Text(if (connected) "متصل به دستگاه" else "بدون اتصال")
+                Text(message, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Text("انتخاب قابلیت", style = MaterialTheme.typography.titleLarge)
+        Mode.entries.forEach { mode ->
+            Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(mode.title, style = MaterialTheme.typography.titleLarge)
+                    Text(mode.description, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        Text("در حالت Smart، قطع ارتباط گوشی باید باعث خاموشی خروجی‌های دستگاه شود.",
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun ModeScreen(
+    mode: Mode,
+    message: String,
+    manualRpm: String, onManualRpm: (String) -> Unit,
+    manualPulse: String, onManualPulse: (String) -> Unit,
+    manualSeconds: String, onManualSeconds: (String) -> Unit,
+    manualPump: String, onManualPump: (String) -> Unit,
+    flowRpm: String, onFlowRpm: (String) -> Unit,
+    flowPulse: String, onFlowPulse: (String) -> Unit,
+    flowSeconds: String, onFlowSeconds: (String) -> Unit,
+    flowVolumes: MutableList<String>,
+    leakP1: String, onLeakP1: (String) -> Unit,
+    leakP2: String, onLeakP2: (String) -> Unit,
+    leakTimer: Boolean,
+    leakRemaining: Int,
+    onStartLeakTimer: () -> Unit,
+    onStart: (Mode, Map<String, String>) -> Unit,
+    onBack: () -> Unit
+) {
+    val volumeNumbers = flowVolumes.mapNotNull { it.toDoubleOrNull() }
+    val flowSpread = if (volumeNumbers.size == 4 && volumeNumbers.average() > 0.0) {
+        (volumeNumbers.maxOrNull()!! - volumeNumbers.minOrNull()!!) / volumeNumbers.average() * 100.0
+    } else null
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(mode.description, style = MaterialTheme.typography.titleMedium)
+        when (mode) {
+            Mode.NORMAL -> {
+                Text("پروفایل اولیه: فاز آماده‌سازی ۱۰ ثانیه + ۱۲ مرحله شستشو، هر مرحله ۲۰ ثانیه.")
+                Text("دور و عرض پالس هر مرحله از منوی «برنامه‌ساز» قابل تغییر است.")
+                Button(onClick = { onStart(mode, emptyMap()) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("شروع شستشوی معمولی")
+                }
+            }
+            Mode.MANUAL -> {
+                NumberInput("RPM", manualRpm, onManualRpm)
+                NumberInput("عرض پالس (µs)", manualPulse, onManualPulse)
+                NumberInput("مدت (ثانیه)", manualSeconds, onManualSeconds)
+                NumberInput("PWM پمپ (%)", manualPump, onManualPump)
+                Button(onClick = {
+                    onStart(mode, mapOf(
+                        "rpm" to manualRpm,
+                        "pulse_us" to manualPulse,
+                        "duration_sec" to manualSeconds,
+                        "pump_pwm" to manualPump,
+                        "mask" to "15"
+                    ))
+                }, modifier = Modifier.fillMaxWidth()) { Text("شروع حالت دستی") }
+            }
+            Mode.FLOW -> {
+                NumberInput("RPM", flowRpm, onFlowRpm)
+                NumberInput("عرض پالس (µs)", flowPulse, onFlowPulse)
+                NumberInput("مدت (ثانیه)", flowSeconds, onFlowSeconds)
+                Button(onClick = {
+                    onStart(mode, mapOf(
+                        "rpm" to flowRpm,
+                        "pulse_us" to flowPulse,
+                        "duration_sec" to flowSeconds,
+                        "pump_pwm" to "50",
+                        "mask" to "15"
+                    ))
+                }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی") }
+                Text("پس از پایان آزمون، حجم جمع‌شده هر انژکتور را بر حسب mL وارد کن.")
+                flowVolumes.forEachIndexed { index, value ->
+                    NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value) { flowVolumes[index] = it }
+                }
+                if (flowSpread != null) {
+                    Text("اختلاف بیشینه تا کمینه نسبت به میانگین: " +
+                        String.format(Locale.US, "%.1f", flowSpread) + "٪")
+                } else {
+                    Text("برای محاسبه اختلاف، هر چهار حجم را وارد کن.")
+                }
+                Text("این نسخه فلومتر ندارد؛ نتیجه فقط بر اساس حجم‌هایی است که اپراتور وارد می‌کند.")
+            }
+            Mode.LEAK -> {
+                Text("ابتدا فشار را با گیج مکانیکی به‌صورت ایمن برقرار کن. این آزمون به سنسور فشار متصل نیست.")
+                NumberInput("قرائت اول گیج (bar)", leakP1, onLeakP1)
+                Button(onClick = onStartLeakTimer, enabled = !leakTimer, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (leakTimer) "در حال انتظار..." else "ثبت قرائت اول و شروع ۱۰ ثانیه")
+                }
+                if (leakTimer) Text("زمان باقی‌مانده: " + leakRemaining + " ثانیه")
+                NumberInput("قرائت دوم گیج (bar)", leakP2, onLeakP2)
+                val p1 = leakP1.toDoubleOrNull()
+                val p2 = leakP2.toDoubleOrNull()
+                if (!leakTimer && p1 != null && p2 != null) {
+                    val drop = (p1 - p2).coerceAtLeast(0.0)
+                    Text("افت ثبت‌شده: " + String.format(Locale.US, "%.2f", drop) + " bar")
+                    Text("این نسخه افت را گزارش می‌کند؛ حد قبولی باید با مشخصات دستگاه تعیین شود.")
+                }
+            }
+        }
+        if (message.isNotBlank()) {
+            Card(Modifier.fillMaxWidth()) {
+                Text(message, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("بازگشت") }
+    }
+}
+
+@Composable
+private fun ProgramEditor(
+    stages: MutableList<UiStage>,
+    onChange: (Int, UiStage) -> Unit,
+    onAdd: () -> Unit,
+    onRemove: (Int) -> Unit,
+    onMove: (Int, Int) -> Unit,
+    onSave: () -> Unit,
+    onUpload: () -> Unit,
+    message: String
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
+        Text("فاز آماده‌سازی ۱۰ ثانیه‌ای در زمان ارسال اضافه می‌شود. حداکثر ۱۵ مرحله شستشو.")
+        stages.forEachIndexed { index, stage ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("مرحله " + (index + 1), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { onMove(index, -1) }, enabled = index > 0) { Text("↑") }
+                        Spacer(Modifier.width(4.dp))
+                        OutlinedButton(onClick = { onMove(index, 1) }, enabled = index < stages.lastIndex) { Text("↓") }
+                        Spacer(Modifier.width(4.dp))
+                        OutlinedButton(onClick = { onRemove(index) }, enabled = stages.size > 1) { Text("حذف") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumberInput("RPM", stage.rpm.toString(), { onChange(index, stage.copy(rpm = it.toIntOrNull() ?: stage.rpm)) }, Modifier.weight(1f))
+                        NumberInput("پالس µs", stage.pulseUs.toString(), { onChange(index, stage.copy(pulseUs = it.toIntOrNull() ?: stage.pulseUs)) }, Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumberInput("زمان ثانیه", stage.seconds.toString(), { onChange(index, stage.copy(seconds = it.toIntOrNull() ?: stage.seconds)) }, Modifier.weight(1f))
+                        NumberInput("PWM ٪", stage.pumpPct.toString(), { onChange(index, stage.copy(pumpPct = it.toIntOrNull() ?: stage.pumpPct)) }, Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+        OutlinedButton(onClick = onAdd, enabled = stages.size < 15, modifier = Modifier.fillMaxWidth()) {
+            Text("افزودن مرحله")
+        }
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره روی گوشی") }
+        Button(onClick = onUpload, modifier = Modifier.fillMaxWidth()) { Text("ارسال برنامه به ESP32") }
+        Text(message, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DeviceScreen(
+    connected: Boolean,
+    ip: String,
+    onIp: (String) -> Unit,
+    status: String,
+    message: String,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onStop: () -> Unit
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("۱. از تنظیمات Wi-Fi گوشی به شبکه INJECTOR-PRO وصل شو.")
+        Text("۲. رمز شبکه روی OLED دستگاه نمایش داده می‌شود.")
+        NumberInput("IP دستگاه", ip, onIp)
+        Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) { Text("بررسی اتصال") }
+        Text(if (connected) "وضعیت: متصل" else "وضعیت: قطع")
+        Card(Modifier.fillMaxWidth()) {
+            Text(status, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+        }
+        Button(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("توقف فوری") }
+        OutlinedButton(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) { Text("قطع Heartbeat") }
+        Text(message, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun NumberInput(
+    label: String,
+    value: String,
+    onValue: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { new -> onValue(new.filter { it.isDigit() || it == '.' }) },
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = modifier.fillMaxWidth()
+    )
+}
