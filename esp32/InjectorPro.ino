@@ -261,7 +261,7 @@ void IRAM_ATTR injectorTimerCallback(void *) {
     }
     portEXIT_CRITICAL(&injMux);
 
-    if (!active) return;
+    if (!active || injCountDone) return;
     if (minDelta < 20) minDelta = 20;
     if (minDelta > 160) {
       esp_timer_start_once(injTimer, (uint64_t)(minDelta - 120));
@@ -280,7 +280,11 @@ void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask, uint32_t p
   portENTER_CRITICAL(&injMux);
   injRun = false;
   injStarted = false;
-  for (uint8_t i = 0; i < 4; ++i) injOpen[i] = false;
+  for (uint8_t i = 0; i < 4; ++i) {
+    injOpen[i] = false;
+    injNext[i] = 0;
+    injClose[i] = 0;
+  }
   portEXIT_CRITICAL(&injMux);
   injectorsOffRaw();
   digitalWrite(PIN_RAIL, HIGH);
@@ -314,6 +318,14 @@ bool validateProgram(const ProgramData &p, String &why) {
       if (s.pulseUs < 500 || s.pulseUs > 20000) { why = "PULSE_RANGE"; return false; }
       if ((s.mask & 0x0F) == 0 || (s.mask & 0xF0) != 0) { why = "INJECTOR_MASK"; return false; }
       if (s.pulseCount > 100000UL) { why = "PULSE_COUNT"; return false; }
+      if (s.pulseCount > 0) {
+        const uint64_t periodUs = 120000000ULL / s.rpm;
+        const uint64_t requiredUs = (uint64_t)s.pulseCount * periodUs + periodUs;
+        if (requiredUs > (uint64_t)s.durationMs * 1000ULL) {
+          why = "PULSE_COUNT_EXCEEDS_STAGE_TIME";
+          return false;
+        }
+      }
     } else if (s.type == STAGE_WAIT) {
       if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pumpPct != 0 || s.pulseCount != 0) { why = "WAIT_STAGE_FORMAT"; return false; }
     } else {
@@ -411,15 +423,14 @@ void applyStage(const ProgramStage &s) {
     injCountDone = false;
     portEXIT_CRITICAL(&injMux);
     injectorsOffRaw();
+    digitalWrite(PIN_RAIL, LOW);
   }
 }
 
 void beginCurrentStage() {
   if (currentStage >= activeProgram.stageCount) {
     stopAllOutputs();
-    runState = (activeProgram.stageCount > 0 &&
-                activeProgram.stages[activeProgram.stageCount - 1].type == STAGE_INJECT)
-                 ? RUN_WAIT_VOLUME : RUN_FINISHED;
+    runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
     return;
   }
   stageStartedAt = millis();
@@ -497,9 +508,6 @@ void handleHeartbeat() {
 bool parseStageCsv(const String &csv, ProgramStage &s) {
   unsigned int type = 0, rpm = 0, pulse = 0, mask = 0, pump = 0;
   unsigned long duration = 0;
-  const int count = sscanf(csv.c_str(), "%u,%u,%u,%lu,%u,%u",
-                           &type, &rpm, &pulse, &duration, &mask, &pump);
-  if (count != 6 || type > 255 || rpm > 65535 || pulse > 65535 || mask > 255 || pump > 255) return false;
   unsigned long pulseCount = 0;
   const int countWithPulseCount = sscanf(csv.c_str(), "%u,%u,%u,%lu,%u,%u,%lu",
                             &type, &rpm, &pulse, &duration, &mask, &pump, &pulseCount);
