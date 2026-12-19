@@ -999,6 +999,8 @@ bool startSelectedProgram(uint8_t mode) {
 }
 
 // ------------------------ UI INPUT ------------------------
+void saveManualSettings();
+
 void handleUiInput() {
   nextButton.update();
   prevButton.update();
