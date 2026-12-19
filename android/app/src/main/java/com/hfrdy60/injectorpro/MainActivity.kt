@@ -485,7 +485,7 @@ private fun ModeScreen(
                 }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی") }
                 Text("پس از پایان آزمون، حجم جمع‌شده هر انژکتور را بر حسب mL وارد کن.")
                 flowVolumes.forEachIndexed { index, value ->
-                    NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value) { flowVolumes[index] = it }
+                    NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value, { flowVolumes[index] = it })
                 }
                 if (flowSpread != null) {
                     Text("اختلاف بیشینه تا کمینه نسبت به میانگین: " +
