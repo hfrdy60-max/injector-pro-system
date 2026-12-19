@@ -298,6 +298,32 @@ private fun InjectorRoot() {
                     manualSeconds = manualSeconds, onManualSeconds = { manualSeconds = it },
                     manualPump = manualPump, onManualPump = { manualPump = it },
                     flowVolumes = flowVolumes,
+                    onSaveFlowReport = { volumes ->
+                        if (!connected || !phoneModeEnabled) {
+                            message = "ابتدا به دستگاه متصل شو و Phone Mode را فعال کن."
+                        } else {
+                            val values = mapOf(
+                                "inj1_ml" to volumes.getOrElse(0) { "" },
+                                "inj2_ml" to volumes.getOrElse(1) { "" },
+                                "inj3_ml" to volumes.getOrElse(2) { "" },
+                                "inj4_ml" to volumes.getOrElse(3) { "" }
+                            )
+                            api.post("/api/flow-report", values) { ok, response ->
+                                message = if (ok) "گزارش دبی روی ESP32 ذخیره شد. " + response
+                                          else "ذخیره گزارش روی دستگاه ناموفق بود: " + response
+                            }
+                        }
+                    },
+                    onSaveLeakReport = { p1, p2 ->
+                        if (!connected || !phoneModeEnabled) {
+                            message = "ابتدا به دستگاه متصل شو و Phone Mode را فعال کن."
+                        } else {
+                            api.post("/api/leak-report", mapOf("p1_bar" to p1, "p2_bar" to p2)) { ok, response ->
+                                message = if (ok) "گزارش نشتی روی ESP32 ذخیره شد. " + response
+                                          else "ذخیره گزارش روی دستگاه ناموفق بود: " + response
+                            }
+                        }
+                    },
                     leakP1 = leakP1, onLeakP1 = { leakP1 = it; leakCompleted = false },
                     leakP2 = leakP2, onLeakP2 = { leakP2 = it },
                     leakTimer = leakTimer,
@@ -448,6 +474,8 @@ private fun ModeScreen(
     manualSeconds: String, onManualSeconds: (String) -> Unit,
     manualPump: String, onManualPump: (String) -> Unit,
     flowVolumes: MutableList<String>,
+    onSaveFlowReport: (List<String>) -> Unit,
+    onSaveLeakReport: (String, String) -> Unit,
     leakP1: String, onLeakP1: (String) -> Unit,
     leakP2: String, onLeakP2: (String) -> Unit,
     leakTimer: Boolean,
@@ -506,6 +534,7 @@ private fun ModeScreen(
                     Text("اختلاف بیشینه تا کمینه نسبت به میانگین: " +
                         String.format(Locale.US, "%.1f", flowSpread) + "٪")
                     Button(onClick = {
+                        onSaveFlowReport(flowVolumes.toList())
                         val report = JSONObject().apply {
                             put("type", "flow_manual")
                             put("volumes_ml", JSONArray(volumeNumbers))
@@ -538,6 +567,7 @@ private fun ModeScreen(
                     Text("این نسخه افت را گزارش می‌کند؛ حد قبولی باید با مشخصات دستگاه تعیین شود.")
                     Button(
                         onClick = {
+                            onSaveLeakReport(leakP1, leakP2)
                             val report = JSONObject().apply {
                                 put("type", "leak_manual_gauge")
                                 put("p1_bar", p1)
