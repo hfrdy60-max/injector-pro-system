@@ -676,7 +676,7 @@ void drawManualScreen() {
   display.print(values[manualField]);
   display.setTextSize(1);
   display.setCursor(3, 57);
-  display.print("NEXT/PREV:VALUE OK:NEXT");
+  display.print("N/P:VALUE OK:NEXT");
   display.display();
 }
 
@@ -708,7 +708,7 @@ void drawLeakScreen(bool secondReading) {
   display.print(abs(value % 100));
   display.setTextSize(1);
   display.setCursor(3, 57);
-  display.print("NEXT/PREV:0.05 BAR OK:CONT");
+  display.print("N/P:0.05BAR OK:GO");
   display.display();
 }
 
@@ -775,7 +775,7 @@ void drawResistanceResults() {
     }
   }
   display.setCursor(2, 60);
-  display.print("OK:CONTINUE  BACK:CANCEL");
+  display.print("OK:START BACK:MENU");
   display.display();
 }
 
@@ -822,7 +822,7 @@ void drawFlowValues() {
   display.setCursor(65, 42);
   display.print("mL");
   display.setCursor(3, 58);
-  display.print("NEXT/PREV:VALUE OK:NEXT");
+  display.print("N/P:VALUE OK:NEXT");
   display.display();
 }
 
