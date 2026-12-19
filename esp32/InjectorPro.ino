@@ -1,7 +1,7 @@
 /*
- * INJECTOR PRO - ESP32 menu + four operation modes
+ * INJECTOR PRO - Four-key UI, V5-derived modes and Android Wi-Fi control
  * Target: ESP32 DevKit V1, Arduino-ESP32 Core 3.3.x
- * Display: owner-reported SSD1306, 128x64; driver/address must be verified.
+ * Display: confirmed SSD1306, 128x64 I2C; address 0x3C remains to be scanned.
  *
  * IMPORTANT:
  * The power stage is deliberately locked by default. Confirm the final
@@ -17,7 +17,7 @@
 #include "esp_system.h"
 #include "driver/gpio.h"
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h> // TEMPORARY PLACEHOLDER ONLY: not confirmed for SSD1306
+#include <Adafruit_SSD1306.h>
 
 #include "fa_bitmaps.h"
 #include "fa_extra.h"
@@ -41,7 +41,7 @@ static constexpr uint8_t INJ_PINS[4] = {25, 26, 27, 14};
 static constexpr uint8_t PIN_PUMP = 32;
 static constexpr uint8_t PIN_RAIL = 15;
 
-static constexpr uint8_t OLED_ADDRESS = 0x3C; // Must confirm with I2C scanner; controller/driver still unverified.
+static constexpr uint8_t OLED_ADDRESS = 0x3C; // SSD1306 confirmed; verify 0x3C/0x3D with I2C scan.
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
 static constexpr uint8_t PUMP_PWM_BITS = 10;
 static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
@@ -407,11 +407,19 @@ bool startProgram(const ProgramData &p, bool fromSmart, bool flowMode = false) {
     faultText = "INVALID_" + why;
     return false;
   }
-  if (!outputsReady()) {
+  bool needsPowerOutputs = false;
+  for (uint8_t i = 0; i < p.stageCount; ++i) {
+    if (p.stages[i].type == STAGE_PUMP || p.stages[i].type == STAGE_INJECT) {
+      needsPowerOutputs = true;
+      break;
+    }
+  }
+  if (needsPowerOutputs && !outputsReady()) {
     faultText = "OUTPUTS_LOCKED";
     return false;
   }
-  if (fromSmart && (lastHeartbeatAt == 0 || millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS)) {
+  if (fromSmart && (!phoneModeActive || lastHeartbeatAt == 0 ||
+                    millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS)) {
     faultText = "PHONE_TIMEOUT";
     return false;
   }
@@ -430,6 +438,10 @@ bool startProgram(const ProgramData &p, bool fromSmart, bool flowMode = false) {
 }
 
 void applyStage(const ProgramStage &s) {
+  if (s.type == STAGE_WAIT) {
+    stopAllOutputs();
+    return;
+  }
   if (!outputsReady()) { stopAllOutputs(); return; }
   setPumpPercent(s.pumpPct);
   if (s.type == STAGE_INJECT) {
@@ -549,6 +561,10 @@ void handleProgramUpload() {
     sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_NOT_ACTIVE\"}");
     return;
   }
+  if (runState == RUNNING) {
+    sendJson(409, "{\"ok\":false,\"error\":\"DEVICE_BUSY\"}");
+    return;
+  }
   ProgramData incoming = {};
   incoming.schemaVersion = server.arg("schema_version").toInt();
   incoming.programVersion = server.arg("version").toInt();
@@ -598,6 +614,10 @@ void handleStartRequest() {
     sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_OR_HEARTBEAT_REQUIRED\"}");
     return;
   }
+  if (runState == RUNNING) {
+    sendJson(409, "{\"ok\":false,\"error\":\"DEVICE_BUSY\"}");
+    return;
+  }
   const String mode = server.arg("mode");
   ProgramData p = {};
   bool flowMode = false;
@@ -608,6 +628,11 @@ void handleStartRequest() {
   } else if (mode == "flow") {
     flowMode = true;
     p = makeFlowProgram();
+  } else if (mode == "leak") {
+    p.schemaVersion = PROGRAM_SCHEMA_VERSION;
+    p.programVersion = 1;
+    p.stageCount = 1;
+    p.stages[0] = {STAGE_WAIT, 0, 0, 0, 0, 0, 60000UL, 0};
   } else {
     sendJson(400, "{\"ok\":false,\"error\":\"UNKNOWN_MODE\"}");
     return;
@@ -657,8 +682,8 @@ uint8_t selectedStep = 0;
 uint8_t manualField = 0;
 uint8_t flowChannel = 0;
 uint16_t flowVolumeTenthMl[4] = {0, 0, 0, 0};
-int16_t pressureP1 = 300;
-int16_t pressureP2 = 300;
+int16_t pressureP1 = 500;
+int16_t pressureP2 = 500;
 int16_t pressureLimit = 30; // 0.30 bar: legacy reference only; confirm actual limit before use.
 uint32_t leakWaitStarted = 0;
 uint32_t leakRemainingMs = 10000;
@@ -886,7 +911,7 @@ void drawLeakScreen(uint8_t phase) {
   if (phase == 0) {
     drawFa(NC_P1, 124, 22);
     display.setCursor(2, 27);
-    display.print("P1: ");
+    display.print("P1 (SET GAUGE): ");
     drawPressure(40, 27, pressureP1);
     display.setCursor(2, 45);
     display.print("bar - MANUAL GAUGE");
@@ -1000,8 +1025,8 @@ void requestLocalStart(uint8_t mode) {
   if (mode == 3) {
     // No electronic pressure transducer is installed. The leak workflow is
     // gauge-assisted: capture P1, wait with all outputs OFF, then capture P2.
-    pressureP1 = 300;
-    pressureP2 = 300;
+    pressureP1 = 500;
+    pressureP2 = 500;
     leakWaitStarted = 0;
     leakRemainingMs = 60000;
     screen = SCREEN_LEAK_P1;
@@ -1232,7 +1257,7 @@ void setup() {
 void loop() {
   server.handleClient();
   if (stopUiPending) {
-    screen = SCREEN_MODE;
+    screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
     stopUiPending = false;
   }
   handleUiInput();
@@ -1254,10 +1279,14 @@ void loop() {
   }
 
   if (runState == RUN_WAIT_VOLUME && screen == SCREEN_RUN) {
-    flowChannel = 0;
-    screen = SCREEN_FLOW_VALUES;
+    if (phoneModeActive) {
+      screen = SCREEN_PHONE;
+    } else {
+      flowChannel = 0;
+      screen = SCREEN_FLOW_VALUES;
+    }
   } else if (runState == RUN_FINISHED && screen == SCREEN_RUN) {
-    screen = SCREEN_MODE;
+    screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
     uiMessage = "DONE";
   }
   if (runState == RUN_FAULT && screen != SCREEN_LOCKED) screen = SCREEN_LOCKED;
