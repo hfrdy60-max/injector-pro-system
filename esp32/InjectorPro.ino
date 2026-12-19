@@ -1141,7 +1141,7 @@ void drawPinTestScreen() {
   display.print(ledTestOn ? "ON" : "OFF");
   display.setCursor(2, 48);
   display.print("NEXT/PREV: PIN");
-  display.setCursor(2, 60);
+  display.setCursor(2, 56);
   display.print("OK: TOGGLE BACK: EXIT");
   display.display();
 }
