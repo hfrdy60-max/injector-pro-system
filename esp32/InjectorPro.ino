@@ -89,24 +89,6 @@ bool outputsReady() {
          INJPRO_PUMP_CALIBRATION_CONFIRMED;
 }
 
-uint32_t readResistanceMv() {
-  uint32_t samples[9];
-  for (uint8_t i = 0; i < 9; ++i) {
-    samples[i] = analogReadMilliVolts(PIN_RES);
-    if (i != 8) delay(1);
-  }
-  for (uint8_t i = 1; i < 9; ++i) {
-    const uint32_t value = samples[i];
-    int8_t j = (int8_t)i - 1;
-    while (j >= 0 && samples[(uint8_t)j] > value) {
-      samples[(uint8_t)j + 1] = samples[(uint8_t)j];
-      --j;
-    }
-    samples[(uint8_t)j + 1] = value;
-  }
-  return (samples[2] + samples[3] + samples[4] + samples[5] + samples[6]) / 5U;
-}
-
 uint16_t resistanceFromMv(uint32_t mv) {
   if (mv >= RES_ADC_OPEN_MV || mv >= (uint32_t)RES_SUPPLY_MV) return 65535U;
   const float denominator = RES_SUPPLY_MV - (float)mv;
@@ -928,31 +910,48 @@ bool runResistanceCheck(uint8_t mode) {
     digitalWrite(PIN_RAIL, LOW);
     for (uint8_t i = 0; i < 4; ++i) digitalWrite(INJ_PINS[i], LOW);
 
-    digitalWrite(INJ_PINS[channel], HIGH); // Pulse only this injector MOSFET for the resistance test.
-    const uint32_t started = millis();
-    uint32_t lastSampleAt = 0;
+    drawResistanceMeasure(channel, 0, 0); // OLED transfer is before the timed MOSFET pulse.
+    uint32_t samples[24] = {0};
     uint8_t sampleCount = 0;
-    uint32_t sampleSum = 0;
+    uint32_t lastSampleAt = 0;
+    digitalWrite(INJ_PINS[channel], HIGH); // One injector low-side MOSFET, one 100ms test pulse.
+    const uint32_t started = millis();
     while ((uint32_t)(millis() - started) < RES_TEST_MS) {
       const uint32_t now = millis();
-      if (!lastSampleAt || (uint32_t)(now - lastSampleAt) >= RES_SAMPLE_INTERVAL_MS) {
-        sampleSum += readResistanceMv();
-        if (sampleCount < 20U) ++sampleCount;
+      if ((!lastSampleAt || (uint32_t)(now - lastSampleAt) >= RES_SAMPLE_INTERVAL_MS) &&
+          sampleCount < 24U) {
+        samples[sampleCount++] = analogReadMilliVolts(PIN_RES);
         lastSampleAt = now;
       }
-      uint16_t liveX10 = sampleCount ? resistanceFromMv(sampleSum / sampleCount) : 0;
-      drawResistanceMeasure(channel, now - started, liveX10);
       delay(1);
     }
-
     digitalWrite(INJ_PINS[channel], LOW);
+
     if (!sampleCount) {
       resistanceX10[channel] = 65535U;
       resistanceStatus[channel] = RES_OPEN;
     } else {
-      resistanceX10[channel] = resistanceFromMv(sampleSum / sampleCount);
+      for (uint8_t i = 1; i < sampleCount; ++i) {
+        const uint32_t value = samples[i];
+        int8_t j = (int8_t)i - 1;
+        while (j >= 0 && samples[(uint8_t)j] > value) {
+          samples[(uint8_t)j + 1] = samples[(uint8_t)j];
+          --j;
+        }
+        samples[(uint8_t)j + 1] = value;
+      }
+      const uint8_t trim = sampleCount / 4U;
+      uint64_t sum = 0;
+      uint8_t used = 0;
+      for (uint8_t i = trim; i < (uint8_t)(sampleCount - trim); ++i) {
+        sum += samples[i];
+        ++used;
+      }
+      const uint32_t averageMv = used ? (uint32_t)(sum / used) : samples[sampleCount / 2U];
+      resistanceX10[channel] = resistanceFromMv(averageMv);
       resistanceStatus[channel] = classifyResistance(resistanceX10[channel]);
     }
+    drawResistanceMeasure(channel, RES_TEST_MS, resistanceX10[channel]);
 
     if (resistanceStatus[channel] == RES_OK)
       healthyInjectorMask |= (uint8_t)(1U << channel);
