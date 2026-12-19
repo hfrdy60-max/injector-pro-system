@@ -42,7 +42,8 @@ private data class UiStage(
     val pulseUs: Int,
     val seconds: Int,
     val pumpPct: Int = 50,
-    val mask: Int = 15
+    val mask: Int = 15,
+    val type: Int = 2 // 1=pump-only, 2=injector pulse, 3=wait
 )
 
 private enum class Mode(val key: String, val title: String, val description: String) {
@@ -55,7 +56,8 @@ private enum class Mode(val key: String, val title: String, val description: Str
 private fun defaultNormalStages(): List<UiStage> {
     val rpm = listOf(800, 1500, 2500, 3500, 4500, 3000, 2000, 1200, 4000, 2800, 1800, 1000)
     val pulse = listOf(2500, 3000, 3800, 4600, 5400, 4200, 3400, 2800, 5000, 4000, 3200, 2600)
-    return rpm.indices.map { UiStage(rpm[it], pulse[it], 20) }
+    return listOf(UiStage(0, 0, 10, 50, 0, 1)) +
+        rpm.indices.map { UiStage(rpm[it], pulse[it], 20, type = 2) }
 }
 
 private fun loadStages(context: android.content.Context): List<UiStage> {
@@ -66,12 +68,14 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
         if (array.length() !in 1..15) return defaultNormalStages()
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
+            val type = item.optInt("type", 2).coerceIn(1, 3)
             UiStage(
-                rpm = item.optInt("rpm", 1500).coerceIn(300, 6500),
-                pulseUs = item.optInt("pulse", 3000).coerceIn(500, 20000),
+                rpm = if (type == 2) item.optInt("rpm", 1500).coerceIn(300, 6500) else 0,
+                pulseUs = if (type == 2) item.optInt("pulse", 3000).coerceIn(500, 20000) else 0,
                 seconds = item.optInt("seconds", 20).coerceIn(1, 900),
-                pumpPct = item.optInt("pump", 50).coerceIn(0, 100),
-                mask = item.optInt("mask", 15).coerceIn(1, 15)
+                pumpPct = if (type == 3) 0 else item.optInt("pump", 50).coerceIn(0, 100),
+                mask = if (type == 2) item.optInt("mask", 15).coerceIn(1, 15) else 0,
+                type = type
             )
         }
     } catch (_: Exception) {
@@ -88,6 +92,7 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>) 
             put("seconds", stage.seconds)
             put("pump", stage.pumpPct)
             put("mask", stage.mask)
+            put("type", stage.type)
         })
     }
     context.getSharedPreferences("injector_pro", 0)
@@ -182,13 +187,16 @@ private class InjectorApi {
             "schema_version" to "1",
             "version" to "1",
             "program_id" to "0",
-            "stage_count" to (stages.size + 1).toString()
+            "stage_count" to stages.size.toString()
         )
-        values["stage0"] = "1,0,0,10000,0,50"
         stages.forEachIndexed { index, stage ->
-            val n = index + 1
-            values["stage" + n] =
-                "2," + stage.rpm + "," + stage.pulseUs + "," + (stage.seconds * 1000) + "," + stage.mask + "," + stage.pumpPct
+            val rpm = if (stage.type == 2) stage.rpm else 0
+            val pulse = if (stage.type == 2) stage.pulseUs else 0
+            val mask = if (stage.type == 2) stage.mask else 0
+            val pump = if (stage.type == 3) 0 else stage.pumpPct
+            values["stage" + index] =
+                stage.type.toString() + "," + rpm + "," + pulse + "," +
+                (stage.seconds * 1000) + "," + mask + "," + pump
         }
         post("/api/program", values, callback)
     }
@@ -327,7 +335,7 @@ private fun InjectorRoot() {
                 2 -> ProgramEditor(
                     stages = normalStages,
                     onChange = { index, updated -> normalStages[index] = updated },
-                    onAdd = { if (normalStages.size < 15) normalStages.add(UiStage(1200, 3000, 20)) },
+                    onAdd = { if (normalStages.size < 16) normalStages.add(UiStage(1200, 3000, 20)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
                     onMove = { index, direction ->
                         val next = index + direction
@@ -529,7 +537,7 @@ private fun ProgramEditor(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
-        Text("فاز آماده‌سازی ۱۰ ثانیه‌ای در زمان ارسال اضافه می‌شود. حداکثر ۱۵ مرحله شستشو.")
+        Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۱۶ مرحله.")
         stages.forEachIndexed { index, stage ->
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -541,13 +549,44 @@ private fun ProgramEditor(
                         Spacer(Modifier.width(4.dp))
                         OutlinedButton(onClick = { onRemove(index) }, enabled = stages.size > 1) { Text("حذف") }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NumberInput("RPM", stage.rpm.toString(), { onChange(index, stage.copy(rpm = it.toIntOrNull() ?: stage.rpm)) }, Modifier.weight(1f))
-                        NumberInput("پالس µs", stage.pulseUs.toString(), { onChange(index, stage.copy(pulseUs = it.toIntOrNull() ?: stage.pulseUs)) }, Modifier.weight(1f))
+                    val typeLabel = when (stage.type) {
+                        1 -> "پمپ تنها"
+                        3 -> "مکث"
+                        else -> "پالس انژکتور"
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NumberInput("زمان ثانیه", stage.seconds.toString(), { onChange(index, stage.copy(seconds = it.toIntOrNull() ?: stage.seconds)) }, Modifier.weight(1f))
-                        NumberInput("PWM ٪", stage.pumpPct.toString(), { onChange(index, stage.copy(pumpPct = it.toIntOrNull() ?: stage.pumpPct)) }, Modifier.weight(1f))
+                    OutlinedButton(onClick = {
+                        val nextType = when (stage.type) { 1 -> 2; 2 -> 3; else -> 1 }
+                        val nextStage = when (nextType) {
+                            1 -> stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 50)
+                            2 -> stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50)
+                            else -> stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0)
+                        }
+                        onChange(index, nextStage)
+                    }) { Text("نوع مرحله: " + typeLabel + "  (تغییر)") }
+                    NumberInput("زمان ثانیه", stage.seconds.toString(), {
+                        onChange(index, stage.copy(seconds = (it.toIntOrNull() ?: stage.seconds).coerceIn(1, 900)))
+                    })
+                    if (stage.type == 2) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            NumberInput("RPM", stage.rpm.toString(), {
+                                onChange(index, stage.copy(rpm = (it.toIntOrNull() ?: stage.rpm).coerceIn(300, 6500)))
+                            }, Modifier.weight(1f))
+                            NumberInput("پالس µs", stage.pulseUs.toString(), {
+                                onChange(index, stage.copy(pulseUs = (it.toIntOrNull() ?: stage.pulseUs).coerceIn(500, 20000)))
+                            }, Modifier.weight(1f))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            NumberInput("PWM ٪", stage.pumpPct.toString(), {
+                                onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
+                            }, Modifier.weight(1f))
+                            NumberInput("کانال‌ها 1..15", stage.mask.toString(), {
+                                onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
+                            }, Modifier.weight(1f))
+                        }
+                    } else if (stage.type == 1) {
+                        NumberInput("PWM پمپ ٪", stage.pumpPct.toString(), {
+                            onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
+                        })
                     }
                 }
             }
