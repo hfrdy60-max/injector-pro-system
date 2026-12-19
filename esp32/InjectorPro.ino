@@ -27,6 +27,7 @@
 #define INJPRO_PINMAP_CONFIRMED           0
 #define INJPRO_ESTOP_HARDWARE_CONFIRMED   0
 #define INJPRO_RESISTANCE_CHECK_CONFIRMED 0
+#define INJPRO_PUMP_CALIBRATION_CONFIRMED  0
 
 static constexpr uint8_t PIN_SDA = 21;
 static constexpr uint8_t PIN_SCL = 22;
@@ -126,7 +127,8 @@ bool outputsReady() {
   return INJPRO_ENABLE_OUTPUTS &&
          INJPRO_PINMAP_CONFIRMED &&
          INJPRO_ESTOP_HARDWARE_CONFIRMED &&
-         INJPRO_RESISTANCE_CHECK_CONFIRMED;
+         INJPRO_RESISTANCE_CHECK_CONFIRMED &&
+         INJPRO_PUMP_CALIBRATION_CONFIRMED;
 }
 
 void injectorsOffRaw() {
@@ -136,10 +138,11 @@ void injectorsOffRaw() {
 void pumpOffRaw() {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   if (pumpAttached) ledcWrite(PIN_PUMP, 0);
+  else digitalWrite(PIN_PUMP, LOW);
 #else
   if (pumpAttached) ledcWrite(0, 0);
+  else digitalWrite(PIN_PUMP, LOW);
 #endif
-  digitalWrite(PIN_PUMP, LOW);
 }
 
 void stopAllOutputs() {
@@ -664,12 +667,12 @@ void drawTitle(const char *rightText) {
   display.print(rightText);
   display.drawFastHLine(0, 10, 128, WHITE);
 }
-void drawModeName(uint8_t mode, int16_t y) {
+void drawModeName(uint8_t mode, int16_t y, uint16_t color = WHITE) {
   switch (mode) {
-    case 0: drawFa(FA_T_CLEAN, 124, y); break;
-    case 1: drawFa(FA_T_MANUAL, 124, y); break;
-    case 2: drawFa(UM_N_FLOW1, 124, y); break;
-    case 3: drawFa(FA_T_LEAK, 124, y); break;
+    case 0: drawFa(FA_T_CLEAN, 124, y, color); break;
+    case 1: drawFa(FA_T_MANUAL, 124, y, color); break;
+    case 2: drawFa(UM_N_FLOW1, 124, y, color); break;
+    case 3: drawFa(FA_T_LEAK, 124, y, color); break;
   }
 }
 
@@ -701,7 +704,7 @@ void drawMenu() {
     if (index >= 4) break;
     const int16_t y = 14 + row * 16;
     if (index == selectedMode) display.fillRect(0, y - 1, 128, 16, WHITE);
-    drawModeName(index, y);
+    drawModeName(index, y, index == selectedMode ? BLACK : WHITE);
     if (index == selectedMode) {
       display.setTextColor(BLACK);
       display.setCursor(2, y + 4);
@@ -953,15 +956,15 @@ void handleUiInput() {
   if (screen == SCREEN_HOME) {
     if (encClick || ok) screen = SCREEN_MENU;
   } else if (screen == SCREEN_MENU) {
-    if (delta) selectedMode = (selectedMode + 4 + delta) % 4;
+    if (delta) selectedMode = (selectedMode + 4 + (delta % 4)) % 4;
     if (encClick || ok) { selectedAction = 0; screen = SCREEN_MODE; }
     if (back) screen = SCREEN_HOME;
   } else if (screen == SCREEN_MODE) {
-    if (delta) selectedAction = (selectedAction + 3 + delta) % 3;
+    if (delta) selectedAction = (selectedAction + 3 + (delta % 3)) % 3;
     if (encClick || ok) onModeAction();
     if (back) screen = SCREEN_MENU;
   } else if (screen == SCREEN_NORMAL_STEPS) {
-    if (delta) selectedStep = (selectedStep + 12 + delta) % 12;
+    if (delta) selectedStep = (selectedStep + 12 + (delta % 12)) % 12;
     if (encClick || ok) requestLocalStart(0);
     if (back) screen = SCREEN_MODE;
   } else if (screen == SCREEN_MANUAL) {
