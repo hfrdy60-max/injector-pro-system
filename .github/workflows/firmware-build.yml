@@ -2,7 +2,7 @@ name: ESP32 firmware compile
 
 on:
   push:
-    branches: [main]
+    branches: [main, standalone-v5-four-modes]
     paths:
       - "esp32/**"
       - "platformio.ini"
