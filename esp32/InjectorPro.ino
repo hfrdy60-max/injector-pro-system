@@ -39,6 +39,9 @@ static constexpr uint8_t PIN_RAIL = 15;
 static constexpr uint8_t TEST_PINS[6] = {25, 26, 27, 14, 32, 15};
 static uint8_t ledTestChannel = 0;
 static bool ledTestOn = false;
+static constexpr uint8_t TEST_PINS[6] = {25, 26, 27, 14, 32, 15};
+static uint8_t ledTestChannel = 0;
+static bool ledTestOn = false;
 
 static constexpr uint8_t OLED_ADDRESS = 0x3C; // SSD1306 confirmed; verify 0x3C/0x3D with I2C scan.
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
@@ -119,6 +122,7 @@ uint32_t runRemainingMs = 0;
 bool smartRun = false;
 uint32_t lastHeartbeatAt = 0;
 bool phoneModeActive = false;
+String activePhoneMode = "";
 String faultText = "NONE";
 bool stopUiPending = false;
 
@@ -434,6 +438,7 @@ void enterFault(const String &reason) {
   runState = RUN_FAULT;
   faultText = reason;
   smartRun = false;
+  activePhoneMode = "";
 }
 
 bool expectsFlowReadings = false;
@@ -681,6 +686,7 @@ void handleStartRequest() {
     sendJson(code, "{\"ok\":false,\"error\":\"" + faultText + "\"}");
     return;
   }
+  activePhoneMode = mode;
   setPhoneRunScreen();
   sendJson(200, "{\"ok\":true,\"state\":\"RUNNING\"}");
 }
@@ -689,9 +695,101 @@ void handleStopRequest() {
   stopAllOutputs();
   runState = RUN_IDLE;
   smartRun = false;
+  activePhoneMode = "";
   stopUiPending = true;
   faultText = "STOPPED_BY_USER";
   sendJson(200, "{\"ok\":true,\"state\":\"STOPPED\"}");
+}
+
+bool saveReportToNvs(const char *key, const String &json) {
+  Preferences reportPrefs;
+  if (!reportPrefs.begin("reports", false)) return false;
+  const size_t written = reportPrefs.putString(key, json);
+  reportPrefs.end();
+  return written > 0;
+}
+
+void handleFlowReport() {
+  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0) {
+    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_NOT_ACTIVE\"}");
+    return;
+  }
+  if (!smartRun || activePhoneMode != "flow" || runState != RUN_WAIT_VOLUME || !expectsFlowReadings) {
+    sendJson(409, "{\"ok\":false,\"error\":\"FLOW_TEST_NOT_COMPLETE\"}");
+    return;
+  }
+
+  float volume[4] = {0, 0, 0, 0};
+  for (uint8_t i = 0; i < 4; ++i) {
+    const String key = "inj" + String(i + 1) + "_ml";
+    const String raw = server.arg(key);
+    if (!server.hasArg(key) || raw.length() == 0) {
+      sendJson(400, "{\"ok\":false,\"error\":\"MISSING_VOLUME\"}");
+      return;
+    }
+    volume[i] = raw.toFloat();
+    if (!isfinite(volume[i]) || volume[i] < 0.0f || volume[i] > 2000.0f) {
+      sendJson(422, "{\"ok\":false,\"error\":\"VOLUME_RANGE\"}");
+      return;
+    }
+  }
+  float low = volume[0], high = volume[0], sum = 0.0f;
+  for (uint8_t i = 0; i < 4; ++i) {
+    if (volume[i] < low) low = volume[i];
+    if (volume[i] > high) high = volume[i];
+    sum += volume[i];
+  }
+  const float average = sum / 4.0f;
+  const float spread = average > 0.0f ? ((high - low) / average) * 100.0f : 0.0f;
+  String json = "{\"type\":\"flow_manual\",\"volumes_ml\":[";
+  for (uint8_t i = 0; i < 4; ++i) {
+    if (i) json += ",";
+    json += String(volume[i], 2);
+  }
+  json += "],\"spread_percent\":" + String(spread, 2) + "}";
+  if (!saveReportToNvs("flow", json)) {
+    sendJson(500, "{\"ok\":false,\"error\":\"REPORT_SAVE_FAILED\"}");
+    return;
+  }
+  runState = RUN_FINISHED;
+  smartRun = false;
+  expectsFlowReadings = false;
+  sendJson(200, "{\"ok\":true,\"saved\":true,\"report\":" + json + "}");
+}
+
+void handleLeakReport() {
+  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0) {
+    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_NOT_ACTIVE\"}");
+    return;
+  }
+  if (!smartRun || activePhoneMode != "leak" || runState != RUN_FINISHED) {
+    sendJson(409, "{\"ok\":false,\"error\":\"LEAK_HOLD_NOT_COMPLETE\"}");
+    return;
+  }
+  const String rawP1 = server.arg("p1_bar");
+  const String rawP2 = server.arg("p2_bar");
+  if (!server.hasArg("p1_bar") || !server.hasArg("p2_bar") ||
+      rawP1.length() == 0 || rawP2.length() == 0) {
+    sendJson(400, "{\"ok\":false,\"error\":\"MISSING_PRESSURE\"}");
+    return;
+  }
+  const float p1 = rawP1.toFloat();
+  const float p2 = rawP2.toFloat();
+  if (!isfinite(p1) || !isfinite(p2) || p1 < 0.0f || p2 < 0.0f ||
+      p1 > 10.0f || p2 > 10.0f) {
+    sendJson(422, "{\"ok\":false,\"error\":\"PRESSURE_RANGE\"}");
+    return;
+  }
+  const float drop = p1 - p2;
+  String json = "{\"type\":\"leak_manual_gauge\",\"p1_bar\":" +
+                String(p1, 2) + ",\"p2_bar\":" + String(p2, 2) +
+                ",\"drop_bar\":" + String(drop, 2) + ",\"hold_seconds\":60}";
+  if (!saveReportToNvs("leak", json)) {
+    sendJson(500, "{\"ok\":false,\"error\":\"REPORT_SAVE_FAILED\"}");
+    return;
+  }
+  smartRun = false;
+  sendJson(200, "{\"ok\":true,\"saved\":true,\"report\":" + json + "}");
 }
 
 void setupNetwork() {
@@ -703,6 +801,8 @@ void setupNetwork() {
   server.on("/api/program", HTTP_POST, handleProgramUpload);
   server.on("/api/start", HTTP_POST, handleStartRequest);
   server.on("/api/stop", HTTP_POST, handleStopRequest);
+  server.on("/api/flow-report", HTTP_POST, handleFlowReport);
+  server.on("/api/leak-report", HTTP_POST, handleLeakReport);
   server.onNotFound([]() { sendJson(404, "{\"ok\":false,\"error\":\"NOT_FOUND\"}"); });
   server.begin();
 }
@@ -1047,6 +1147,16 @@ void applyLedTest() {
   if (ledTestOn) digitalWrite(TEST_PINS[ledTestChannel], HIGH);
 }
 
+void allTestPinsLow() {
+  for (uint8_t i = 0; i < 6; ++i) digitalWrite(TEST_PINS[i], LOW);
+  ledTestOn = false;
+}
+
+void applyLedTest() {
+  allTestPinsLow();
+  if (ledTestOn) digitalWrite(TEST_PINS[ledTestChannel], HIGH);
+}
+
 void drawPhoneScreen() {
   display.clearDisplay();
   drawTitle("PHONE");
@@ -1173,6 +1283,7 @@ void enterPhoneMode() {
   smartRun = false;
   lastHeartbeatAt = 0;
   phoneModeActive = true;
+  activePhoneMode = "";
   faultText = "PHONE_MODE_READY";
   screen = SCREEN_PHONE;
   uiMessage = "SMART WIFI READY";
@@ -1186,6 +1297,7 @@ void exitPhoneMode() {
   }
   phoneModeActive = false;
   lastHeartbeatAt = 0;
+  activePhoneMode = "";
   faultText = "NONE";
   screen = SCREEN_HOME;
 }
@@ -1195,6 +1307,20 @@ void handleUiInput() {
   prevButton.update();
   okButton.update();
   backButton.update();
+
+  // Hold NEXT + PREV for 3 seconds on HOME to enter GPIO LED diagnostics.
+  // Disconnect the entire 12 V power stage before using this screen.
+  if (screen == SCREEN_HOME && nextButton.heldFor(3000) && prevButton.heldFor(3000)) {
+    nextButton.consumeHold();
+    prevButton.consumeHold();
+    stopAllOutputs();
+    ledTestChannel = 0;
+    ledTestOn = false;
+    allTestPinsLow();
+    screen = SCREEN_PIN_TEST;
+    showCurrentScreen();
+    return;
+  }
 
   // Holding OK for 10 seconds while idle is the only way to enable phone control.
   // It is evaluated before short-click handling, so it cannot trigger a second action.
@@ -1279,6 +1405,19 @@ void handleUiInput() {
     if (back) screen = SCREEN_MODE;
   } else if (screen == SCREEN_LEAK_RESULT) {
     if (ok || back || next || prev) screen = SCREEN_MODE;
+  } else if (screen == SCREEN_PIN_TEST) {
+    if (next || prev) {
+      allTestPinsLow();
+      ledTestChannel = next ? (ledTestChannel + 1) % 6 : (ledTestChannel + 5) % 6;
+    }
+    if (ok) {
+      ledTestOn = !ledTestOn;
+      applyLedTest();
+    }
+    if (back) {
+      allTestPinsLow();
+      screen = SCREEN_HOME;
+    }
   } else if (screen == SCREEN_PHONE) {
     if (back) exitPhoneMode();
   } else if (screen == SCREEN_RUN) {
@@ -1373,5 +1512,6 @@ void loop() {
     uiMessage = "DONE";
   }
   if (runState == RUN_FAULT && screen != SCREEN_LOCKED) screen = SCREEN_LOCKED;
+  if (screen != SCREEN_PIN_TEST && ledTestOn) allTestPinsLow();
   delay(2);
 }
