@@ -315,7 +315,10 @@ private fun InjectorRoot() {
                             api.stop { ok, response ->
                                 message = if (ok) "خروجی‌ها متوقف شدند. قرائت اول را ثبت کن." else response
                                 api.startHeartbeat()
-                                leakTimer = true
+                                if (ok) {
+                                    leakCompleted = false
+                                    leakTimer = true
+                                }
                             }
                         }
                     },
