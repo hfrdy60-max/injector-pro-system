@@ -66,7 +66,7 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
         ?: return defaultNormalStages()
     return try {
         val array = JSONArray(raw)
-        if (array.length() !in 1..16) return defaultNormalStages()
+        if (array.length() !in 1..20) return defaultNormalStages()
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
             val type = item.optInt("type", 2).coerceIn(1, 3)
@@ -344,7 +344,7 @@ private fun InjectorRoot() {
                 2 -> ProgramEditor(
                     stages = normalStages,
                     onChange = { index, updated -> normalStages[index] = updated },
-                    onAdd = { if (normalStages.size < 16) normalStages.add(UiStage(1200, 3000, 20)) },
+                    onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
                     onMove = { index, direction ->
                         val next = index + direction
@@ -579,7 +579,7 @@ private fun ProgramEditor(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
-        Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۱۶ مرحله.")
+        Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۲۰ مرحله.")
         stages.forEachIndexed { index, stage ->
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -636,7 +636,7 @@ private fun ProgramEditor(
                 }
             }
         }
-        OutlinedButton(onClick = onAdd, enabled = stages.size < 16, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = onAdd, enabled = stages.size < 20, modifier = Modifier.fillMaxWidth()) {
             Text("افزودن مرحله")
         }
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره روی گوشی") }
