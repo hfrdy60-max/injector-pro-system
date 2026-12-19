@@ -43,7 +43,8 @@ private data class UiStage(
     val seconds: Int,
     val pumpPct: Int = 50,
     val mask: Int = 15,
-    val type: Int = 2 // 1=pump-only, 2=injector pulse, 3=wait
+    val type: Int = 2, // 1=pump-only, 2=injector pulse, 3=wait
+    val pulseCount: Int = 0 // 0=continuous until stage duration
 )
 
 private enum class Mode(val key: String, val title: String, val description: String) {
@@ -75,7 +76,8 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
                 seconds = item.optInt("seconds", 20).coerceIn(1, 900),
                 pumpPct = if (type == 3) 0 else item.optInt("pump", 50).coerceIn(0, 100),
                 mask = if (type == 2) item.optInt("mask", 15).coerceIn(1, 15) else 0,
-                type = type
+                type = type,
+                pulseCount = if (type == 2) item.optInt("pulse_count", 0).coerceIn(0, 100000) else 0
             )
         }
     } catch (_: Exception) {
@@ -93,6 +95,7 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>) 
             put("pump", stage.pumpPct)
             put("mask", stage.mask)
             put("type", stage.type)
+            put("pulse_count", stage.pulseCount)
         })
     }
     context.getSharedPreferences("injector_pro", 0)
@@ -184,7 +187,7 @@ private class InjectorApi {
 
     fun uploadNormal(stages: List<UiStage>, callback: (Boolean, String) -> Unit) {
         val values = linkedMapOf(
-            "schema_version" to "1",
+            "schema_version" to "2",
             "version" to "1",
             "program_id" to "0",
             "stage_count" to stages.size.toString()
@@ -196,7 +199,7 @@ private class InjectorApi {
             val pump = if (stage.type == 3) 0 else stage.pumpPct
             values["stage" + index] =
                 stage.type.toString() + "," + rpm + "," + pulse + "," +
-                (stage.seconds * 1000) + "," + mask + "," + pump
+                (stage.seconds * 1000) + "," + mask + "," + pump + "," + stage.pulseCount
         }
         post("/api/program", values, callback)
     }
@@ -557,9 +560,9 @@ private fun ProgramEditor(
                     OutlinedButton(onClick = {
                         val nextType = when (stage.type) { 1 -> 2; 2 -> 3; else -> 1 }
                         val nextStage = when (nextType) {
-                            1 -> stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 50)
-                            2 -> stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50)
-                            else -> stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0)
+                            1 -> stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 50, pulseCount = 0)
+                            2 -> stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50, pulseCount = 0)
+                            else -> stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0, pulseCount = 0)
                         }
                         onChange(index, nextStage)
                     }) { Text("نوع مرحله: " + typeLabel + "  (تغییر)") }
@@ -583,6 +586,9 @@ private fun ProgramEditor(
                                 onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
                             }, Modifier.weight(1f))
                         }
+                        NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
+                            onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
+                        })
                     } else if (stage.type == 1) {
                         NumberInput("PWM پمپ ٪", stage.pumpPct.toString(), {
                             onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
