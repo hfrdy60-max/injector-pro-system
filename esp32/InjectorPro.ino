@@ -40,9 +40,6 @@ static constexpr uint8_t PIN_RAIL = 15;
 static constexpr uint8_t TEST_PINS[6] = {25, 26, 27, 14, 32, 15};
 static uint8_t ledTestChannel = 0;
 static bool ledTestOn = false;
-static constexpr uint8_t TEST_PINS[6] = {25, 26, 27, 14, 32, 15};
-static uint8_t ledTestChannel = 0;
-static bool ledTestOn = false;
 
 static constexpr uint8_t OLED_ADDRESS = 0x3C; // SSD1306 confirmed; verify 0x3C/0x3D with I2C scan.
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
