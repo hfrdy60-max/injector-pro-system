@@ -1,196 +1,83 @@
 /*
- * INJECTOR PRO - Four-key UI, V5-derived modes and Android Wi-Fi control
- * Target: ESP32 DevKit V1, Arduino-ESP32 Core 3.3.x
- * Display: confirmed SSD1306, 128x64 I2C; address 0x3C remains to be scanned.
+ * INJECTOR PRO - Standalone V5-style firmware
+ * Four functions: NORMAL WASH, MANUAL WASH, FLOW TEST, LEAK TEST
+ * Target: ESP32 DevKit V1 / Arduino-ESP32 Core 3.x
  *
- * IMPORTANT:
- * The power stage is deliberately locked by default. Confirm the final
- * MOSFET driver polarity, pin map, emergency-stop hardware, injector
- * resistance circuit and pump calibration before enabling real outputs.
+ * Relay topology:
+ *   Relay OFF (NC): 3.3V -> 100R reference -> ADC sense node -> common
+ *                    injector positive rail -> selected injector coil ->
+ *                    its low-side MOSFET -> GND.
+ *   Relay ON  (NO): common injector positive rail is connected to +12V.
+ * The four injector MOSFETs are independent low-side switches.
+ *
+ * Resistance is sampled one injector at a time for 100 ms.
+ * Full 12V power outputs remain locked until safety checks are completed.
  */
+
 #include <Arduino.h>
 #include <Wire.h>
-#include <WiFi.h>
-#include <WebServer.h>
 #include <Preferences.h>
-#include "esp_timer.h"
-#include "esp_system.h"
-#include "driver/gpio.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <esp_timer.h>
 
-// فقط Bitmapهای استفاده‌شده در رابط کاربری؛ نسخه فشرده و یکپارچه
-struct FaImg { const uint8_t *data; uint8_t w; uint8_t h; };
-static const uint8_t FA_T_CLEAN_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,0,6,0,0,0,128,0,6,6,0,1,192,28,0,224,0,192,24,62,54,230,102,206,216,63,255,255,255,255,248,31,255,255,255,255,248,7,0,0,0,0,0,126,0,0,0,0,0,120,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_T_CLEAN = { FA_T_CLEAN_D, 46, 16 };
+#if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
+#error "This firmware requires Arduino-ESP32 Core 3.x."
+#endif
 
-static const uint8_t FA_T_MANUAL_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,0,2,0,0,0,0,227,0,1,231,54,227,128,49,255,255,227,128,113,223,255,207,0,63,192,0,0,0,14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_T_MANUAL = { FA_T_MANUAL_D, 34, 16 };
-
-static const uint8_t UM_N_FLOW1_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,120,0,0,0,120,0,0,0,56,0,0,0,56,0,0,12,56,0,0,6,56,0,121,134,124,12,127,134,126,28,119,158,0,15,240,0,0,3,128,128,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg UM_N_FLOW1 = { UM_N_FLOW1_D, 32, 16 };
-
-static const uint8_t FA_T_LEAK_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,0,0,7,6,0,0,0,0,224,1,231,54,230,49,255,255,254,113,223,255,254,63,192,0,0,14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_T_LEAK = { FA_T_LEAK_D, 32, 16 };
-
-static const uint8_t FA_W_START_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,32,56,0,0,32,120,0,0,112,100,112,0,6,126,248,51,182,112,252,63,254,96,124,63,254,96,24,112,0,127,251,224,0,31,227,128,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_W_START = { FA_W_START_D, 32, 16 };
-
-static const uint8_t FA_T_CUSTOM_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,128,0,16,0,1,192,0,56,0,1,192,0,56,0,1,192,4,56,0,1,192,28,56,128,121,206,63,184,192,125,223,7,184,224,108,223,255,248,224,125,207,253,243,192,16,3,128,0,0,0,63,0,0,0,0,60,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_T_CUSTOM = { FA_T_CUSTOM_D, 36, 16 };
-
-static const uint8_t FA_S_BACK_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,28,0,0,0,0,0,248,4,0,0,0,0,252,14,0,0,0,64,248,14,0,0,0,65,192,14,0,14,0,224,224,78,0,32,64,12,224,14,0,96,230,108,112,110,96,127,255,255,240,103,224,127,255,255,240,103,224,0,0,0,0,224,0,0,0,0,7,192,32,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_S_BACK = { FA_S_BACK_D, 44, 16 };
-
-static const uint8_t FA_C_STEPS_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,128,8,0,0,1,192,28,0,0,1,192,28,0,0,1,192,28,0,0,1,206,28,0,0,1,223,220,0,192,1,131,220,49,224,49,255,28,63,224,113,254,28,63,224,63,128,0,112,0,62,0,3,224,0,0,0,3,128,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_C_STEPS = { FA_C_STEPS_D, 36, 16 };
-
-static const uint8_t FA_L_RPM_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,64,0,112,96,6,248,112,6,252,112,6,125,224,14,28,0,125,248,0,113,224,0,0,0,0,0,0,0};
-static const FaImg FA_L_RPM = { FA_L_RPM_D, 21, 16 };
-
-static const uint8_t FA_L_PULSE_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,68,0,0,0,110,0,0,0,110,0,0,0,110,0,0,0,110,0,0,12,110,0,7,108,110,96,99,255,239,224,99,255,231,224,103,0,0,96,126,0,0,96,60,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_L_PULSE = { FA_L_PULSE_D, 28, 16 };
-
-static const uint8_t FA_C_TIMES_D[] PROGMEM = {0,0,0,0,0,0,0,0,64,0,0,224,0,0,226,0,0,230,0,0,228,60,0,224,124,230,230,127,254,254,127,254,126,0,0,0,0,224,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_C_TIMES = { FA_C_TIMES_D, 24, 16 };
-
-static const uint8_t FA_L_PUMP_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,32,97,128,112,99,198,127,255,254,63,255,254,6,0,6,6,0,6,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_L_PUMP = { FA_L_PUMP_D, 24, 16 };
-
-static const uint8_t FA_L_INJ_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,0,0,3,192,6,0,0,15,132,6,0,0,28,4,38,0,0,206,14,38,0,112,14,0,6,6,248,199,6,118,6,255,255,7,246,6,127,255,7,230,14,28,0,14,0,125,248,0,124,0,113,224,0,112,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_L_INJ = { FA_L_INJ_D, 40, 16 };
-
-static const uint8_t NC_P1_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,128,32,0,128,0,0,1,128,112,1,192,0,0,1,128,112,1,192,0,64,1,128,112,1,192,128,96,1,128,112,1,193,129,240,1,142,112,1,192,25,240,1,159,112,13,205,217,248,97,191,112,13,255,255,240,99,159,112,12,255,255,240,127,7,0,28,0,0,0,62,126,0,248,0,0,0,0,120,0,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg NC_P1 = { NC_P1_D, 54, 16 };
-
-static const uint8_t NC_P2_D[] PROGMEM = {0,0,64,0,0,0,0,0,0,240,0,0,0,0,0,0,32,0,128,0,0,0,0,112,1,192,0,0,0,0,112,1,192,0,64,0,8,112,1,193,128,64,0,56,112,1,193,129,240,0,127,112,1,192,57,240,6,15,112,29,205,185,240,7,252,112,29,255,255,240,7,248,112,28,255,255,224,14,0,0,56,0,0,0,124,0,1,248,0,0,0,120,0,1,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg NC_P2 = { NC_P2_D, 53, 16 };
-
-static const uint8_t NC_DROP_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,96,0,0,0,0,3,0,0,96,0,0,0,0,3,0,0,96,64,16,0,0,67,0,0,96,64,48,0,0,99,0,0,96,224,124,1,129,243,0,0,96,12,252,8,25,243,0,6,103,108,124,24,57,251,0,7,127,255,252,31,255,243,0,6,127,255,248,15,255,243,0,14,0,0,0,0,0,0,0,124,0,0,0,0,0,0,0,120,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg NC_DROP = { NC_DROP_D, 57, 16 };
-
-static const uint8_t FA_L_REMAIN_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,8,0,0,0,28,0,0,3,156,0,0,1,28,0,0,7,220,0,0,7,220,0,1,231,220,192,97,255,223,192,113,191,143,192,127,128,0,0,28,0,0,64,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_L_REMAIN = { FA_L_REMAIN_D, 27, 16 };
-
-static const uint8_t FA_M_STOPPED_D[] PROGMEM = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,6,0,0,0,0,8,0,3,2,0,0,0,16,24,0,7,143,128,48,0,24,1,128,13,223,142,0,192,28,221,131,15,207,159,49,224,31,255,131,143,255,191,255,224,127,255,3,255,255,31,255,224,0,0,0,120,0,7,0,0,0,0,0,0,0,126,0,0,0,0,0,0,0,120,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const FaImg FA_M_STOPPED = { FA_M_STOPPED_D, 60, 16 };
-
-
-
-// ------------------------ HARDWARE CONFIG ------------------------
+// ------------------------ SAFETY INTERLOCKS ------------------------
+// The user confirmed the four injector-driver channels and the low-current
+// resistance wiring described above. This only permits the 3.3V resistance
+// measurement; it does NOT unlock the 12V pump/injector power stage.
 #define INJPRO_ENABLE_OUTPUTS             0
-#define INJPRO_PINMAP_CONFIRMED           0
+#define INJPRO_PINMAP_CONFIRMED           1
 #define INJPRO_ESTOP_HARDWARE_CONFIRMED   0
-#define INJPRO_RESISTANCE_CHECK_CONFIRMED 0
+#define INJPRO_RESISTANCE_CHECK_CONFIRMED 1
 #define INJPRO_PUMP_CALIBRATION_CONFIRMED  0
 
-static constexpr uint8_t PIN_SDA = 21;
-static constexpr uint8_t PIN_SCL = 22;
+// ------------------------ HARDWARE PINS ------------------------
+static constexpr uint8_t PIN_SDA  = 21;
+static constexpr uint8_t PIN_SCL  = 22;
 static constexpr uint8_t PIN_NEXT = 18;
 static constexpr uint8_t PIN_PREV = 19;
-static constexpr uint8_t PIN_OK = 4;
+static constexpr uint8_t PIN_OK   = 4;
 static constexpr uint8_t PIN_BACK = 33;
 
 static constexpr uint8_t INJ_PINS[4] = {25, 26, 27, 14};
 static constexpr uint8_t PIN_PUMP = 32;
-static constexpr uint8_t PIN_RAIL = 15;
+static constexpr uint8_t PIN_RAIL = 15;  // Shared positive-feed relay; HIGH = +12V/NO.
+static constexpr uint8_t PIN_RES  = 34;  // ADC1 input; resistance sense node.
 
-static constexpr uint8_t OLED_ADDRESS = 0x3C; // SSD1306 confirmed; verify 0x3C/0x3D with I2C scan.
+static constexpr uint8_t OLED_ADDRESS = 0x3C;
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
 static constexpr uint8_t PUMP_PWM_BITS = 10;
-static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
 
-static constexpr uint8_t MAX_STAGES = 20;
-static constexpr uint8_t STAGE_PUMP = 1;
-static constexpr uint8_t STAGE_INJECT = 2;
-static constexpr uint8_t STAGE_WAIT = 3;
+// ------------------------ RESISTANCE TEST ------------------------
+static constexpr float RES_PULLUP_OHMS = 100.0f;  // V5 reference value.
+static constexpr float RES_SUPPLY_MV = 3300.0f;
+static constexpr uint32_t RES_ADC_OPEN_MV = 1500;
+static constexpr uint32_t RES_TEST_MS = 100;
+static constexpr uint32_t RES_SAMPLE_INTERVAL_MS = 5;
+static constexpr uint16_t RES_OK_MIN_X10 = 90;   // 9.0 ohm
+static constexpr uint16_t RES_OK_MAX_X10 = 170;  // 17.0 ohm
 
-Adafruit_SSD1306 display(128, 64, &Wire, -1);
-WebServer server(80);
-Preferences prefs;
-Preferences netPrefs;
-
-// ------------------------ PROGRAM DATA ------------------------
-struct ProgramStage {
-  uint8_t type;
-  uint8_t mask;
-  uint8_t pumpPct;
-  uint8_t reserved;
-  uint16_t rpm;
-  uint16_t pulseUs;
-  uint32_t durationMs;
-  uint32_t pulseCount; // 0=continuous until duration; otherwise exact pulses per selected injector
+enum ResistanceStatus : uint8_t {
+  RES_OK = 0,
+  RES_BAD = 1,
+  RES_OPEN = 2,
+  RES_SHORT = 3
 };
 
-struct ProgramData {
-  uint16_t schemaVersion;
-  uint16_t programVersion;
-  uint8_t stageCount;
-  uint8_t reserved[3];
-  ProgramStage stages[MAX_STAGES];
-};
+uint16_t resistanceX10[4] = {0, 0, 0, 0}; // Per-injector value, in 0.1 ohm.
+uint8_t resistanceStatus[4] = {RES_OPEN, RES_OPEN, RES_OPEN, RES_OPEN};
+uint8_t healthyInjectorMask = 0;
+bool resistanceMeasuredThisBoot = false;
+bool resistanceStorageFault = false;
+Preferences resistancePrefs;
 
-// Binary layout used by earlier firmware with 16 stages. Kept for safe NVS migration.
-struct ProgramDataV2_16 {
-  uint16_t schemaVersion;
-  uint16_t programVersion;
-  uint8_t stageCount;
-  uint8_t reserved[3];
-  ProgramStage stages[16];
-};
-
-struct ManualSettings {
-  uint16_t rpm = 1500;
-  uint16_t pulseUs = 3000;
-  uint16_t durationSec = 60;
-  uint8_t mask = 0x0F;
-  uint8_t pumpPct = 50;
-};
-
-static const uint16_t PROGRAM_SCHEMA_VERSION = 2;
-static const uint16_t NORMAL_RPM[12] = {
-  800, 1500, 2500, 3500, 4500, 3000,
-  2000, 1200, 4000, 2800, 1800, 1000
-};
-static const uint16_t NORMAL_PULSE_US[12] = {
-  2500, 3000, 3800, 4600, 5400, 4200,
-  3400, 2800, 5000, 4000, 3200, 2600
-};
-static constexpr uint32_t NORMAL_STEP_MS = 20000;
-static constexpr uint32_t NORMAL_PRIME_MS = 10000;
-static constexpr uint8_t DEFAULT_PUMP_PWM = 50;
-
-ManualSettings manualCfg;
-ProgramData activeProgram;
-ProgramData lastNormalProgram;
-bool programLoadedFromPhone = false;
-
-// ------------------------ RUN ENGINE ------------------------
-enum RunState : uint8_t { RUN_IDLE, RUNNING, RUN_WAIT_VOLUME, RUN_FINISHED, RUN_FAULT };
-RunState runState = RUN_IDLE;
-uint8_t currentStage = 0;
-uint32_t stageStartedAt = 0;
-uint32_t runRemainingMs = 0;
-bool smartRun = false;
-uint32_t lastHeartbeatAt = 0;
-bool phoneModeActive = false;
-String faultText = "NONE";
-bool stopUiPending = false;
-
-volatile bool injRun = false;
-volatile uint32_t injRpm = 1000;
-volatile uint32_t injPulseUs = 2500;
-volatile uint8_t injMask = 0x0F;
-static bool injOpen[4] = {false, false, false, false};
-static uint32_t injNext[4] = {0, 0, 0, 0};
-static uint32_t injClose[4] = {0, 0, 0, 0};
-static volatile uint32_t injPulseTargetCount = 0;
-static volatile uint32_t injPulseDone[4] = {0, 0, 0, 0};
-static volatile bool injCountDone = false;
-static bool injStarted = false;
-static esp_timer_handle_t injTimer = nullptr;
-static portMUX_TYPE injMux = portMUX_INITIALIZER_UNLOCKED;
-static bool pumpAttached = false;
+bool resistanceTestReady() {
+  return INJPRO_PINMAP_CONFIRMED && INJPRO_RESISTANCE_CHECK_CONFIRMED;
+}
 
 bool outputsReady() {
   return INJPRO_ENABLE_OUTPUTS &&
@@ -200,37 +87,188 @@ bool outputsReady() {
          INJPRO_PUMP_CALIBRATION_CONFIRMED;
 }
 
+uint32_t readResistanceMv() {
+  uint32_t samples[9];
+  for (uint8_t i = 0; i < 9; ++i) {
+    samples[i] = analogReadMilliVolts(PIN_RES);
+    if (i != 8) delay(1);
+  }
+  for (uint8_t i = 1; i < 9; ++i) {
+    const uint32_t value = samples[i];
+    int8_t j = (int8_t)i - 1;
+    while (j >= 0 && samples[(uint8_t)j] > value) {
+      samples[(uint8_t)j + 1] = samples[(uint8_t)j];
+      --j;
+    }
+    samples[(uint8_t)j + 1] = value;
+  }
+  return (samples[2] + samples[3] + samples[4] + samples[5] + samples[6]) / 5U;
+}
+
+uint16_t resistanceFromMv(uint32_t mv) {
+  if (mv >= RES_ADC_OPEN_MV || mv >= (uint32_t)RES_SUPPLY_MV) return 65535U;
+  const float denominator = RES_SUPPLY_MV - (float)mv;
+  if (denominator <= 0.0f) return 65535U;
+  const float ohms = RES_PULLUP_OHMS * (float)mv / denominator;
+  if (!isfinite(ohms) || ohms >= 6553.5f) return 65535U;
+  return (uint16_t)(ohms * 10.0f + 0.5f);
+}
+
+uint8_t classifyResistance(uint16_t valueX10) {
+  if (valueX10 == 65535U || valueX10 > 1000U) return RES_OPEN;
+  if (valueX10 < 10U) return RES_SHORT;
+  if (valueX10 >= RES_OK_MIN_X10 && valueX10 <= RES_OK_MAX_X10) return RES_OK;
+  return RES_BAD;
+}
+
+void saveResistanceResults() {
+  if (!resistancePrefs.begin("injres", false)) {
+    resistanceStorageFault = true;
+    return;
+  }
+  const size_t r = resistancePrefs.putBytes("ohms", resistanceX10, sizeof(resistanceX10));
+  const size_t s = resistancePrefs.putBytes("status", resistanceStatus, sizeof(resistanceStatus));
+  const uint8_t mask = healthyInjectorMask;
+  const size_t m = resistancePrefs.putUChar("healthy", mask);
+  resistancePrefs.end();
+  if (r != sizeof(resistanceX10) || s != sizeof(resistanceStatus) || m != sizeof(mask))
+    resistanceStorageFault = true;
+}
+
+void loadLastResistanceResults() {
+  if (!resistancePrefs.begin("injres", true)) return;
+  if (resistancePrefs.getBytesLength("ohms") == sizeof(resistanceX10))
+    resistancePrefs.getBytes("ohms", resistanceX10, sizeof(resistanceX10));
+  if (resistancePrefs.getBytesLength("status") == sizeof(resistanceStatus))
+    resistancePrefs.getBytes("status", resistanceStatus, sizeof(resistanceStatus));
+  resistancePrefs.end();
+  // Stored readings are display history only. A new test is mandatory after boot.
+  resistanceMeasuredThisBoot = false;
+  healthyInjectorMask = 0;
+}
+
+enum Screen : uint8_t {
+  SCREEN_HOME,
+  SCREEN_MENU,
+  SCREEN_NORMAL,
+  SCREEN_MANUAL,
+  SCREEN_FLOW,
+  SCREEN_LEAK_P1,
+  SCREEN_LEAK_P2,
+  SCREEN_LEAK_RESULT,
+  SCREEN_RES_MEASURE,
+  SCREEN_RES_RESULT,
+  SCREEN_RUN,
+  SCREEN_FLOW_VALUES,
+  SCREEN_DONE,
+  SCREEN_LOCKED
+};
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Preferences settingsPrefs;
+
+Screen screen = SCREEN_HOME;
+uint8_t selectedMode = 0;
+uint8_t pendingMode = 0;
+uint8_t manualField = 0;
+uint8_t flowChannel = 0;
+uint16_t flowVolumeX10[4] = {0, 0, 0, 0};
+int16_t pressureP1X100 = 500;
+int16_t pressureP2X100 = 500;
+String faultText = "NONE";
+
+struct ManualSettings {
+  uint16_t rpm = 1500;
+  uint16_t pulseUs = 3000;
+  uint16_t durationSec = 60;
+  uint8_t pumpPct = 50;
+} manualCfg;
+
+// ------------------------ PROGRAM ENGINE ------------------------
+static constexpr uint8_t MAX_STAGES = 20;
+static constexpr uint8_t STAGE_PUMP = 1;
+static constexpr uint8_t STAGE_INJECT = 2;
+static constexpr uint8_t STAGE_WAIT = 3;
+static constexpr uint16_t NORMAL_RPM[12] = {
+  800, 1500, 2500, 3500, 4500, 3000,
+  2000, 1200, 4000, 2800, 1800, 1000
+};
+static constexpr uint16_t NORMAL_PULSE_US[12] = {
+  2500, 3000, 3800, 4600, 5400, 4200,
+  3400, 2800, 5000, 4000, 3200, 2600
+};
+static constexpr uint32_t NORMAL_PRIME_MS = 10000;
+static constexpr uint32_t NORMAL_STEP_MS = 20000;
+static constexpr uint16_t FLOW_RPM[5] = {2000, 3000, 4000, 5000, 6000};
+static constexpr uint16_t FLOW_PULSE_US[5] = {3000, 5000, 7000, 9000, 10000};
+static constexpr uint32_t FLOW_STEP_MS = 3000;
+static constexpr uint8_t FLOW_CYCLES = 4;
+static constexpr uint32_t LEAK_PUMP_ON_MS = 10000;
+static constexpr uint32_t LEAK_HOLD_MS = 60000;
+
+struct ProgramStage {
+  uint8_t type;
+  uint8_t mask;
+  uint8_t pumpPct;
+  uint8_t reserved;
+  uint16_t rpm;
+  uint16_t pulseUs;
+  uint32_t durationMs;
+  uint32_t pulseCount;
+};
+
+struct ProgramData {
+  uint8_t stageCount;
+  ProgramStage stages[MAX_STAGES];
+};
+
+enum RunState : uint8_t { RUN_IDLE, RUNNING, RUN_WAIT_VOLUME, RUN_FINISHED, RUN_FAULT };
+RunState runState = RUN_IDLE;
+ProgramData activeProgram = {};
+uint8_t currentStage = 0;
+uint32_t stageStartedAt = 0;
+uint32_t runRemainingMs = 0;
+bool expectsFlowReadings = false;
+bool pumpAttached = false;
+
+volatile bool injectorRunning = false;
+volatile bool injectorCountDone = false;
+volatile uint32_t injectorRpm = 1000;
+volatile uint32_t injectorPulseUs = 2500;
+volatile uint8_t injectorMask = 0x0F;
+volatile uint32_t injectorPulseTargetCount = 0;
+volatile uint32_t injectorPulseDone[4] = {0, 0, 0, 0};
+bool injectorOpen[4] = {false, false, false, false};
+uint32_t injectorNext[4] = {0, 0, 0, 0};
+uint32_t injectorClose[4] = {0, 0, 0, 0};
+esp_timer_handle_t injectorTimer = nullptr;
+portMUX_TYPE injectorMux = portMUX_INITIALIZER_UNLOCKED;
+
 void injectorsOffRaw() {
   for (uint8_t i = 0; i < 4; ++i) digitalWrite(INJ_PINS[i], LOW);
 }
 
 void pumpOffRaw() {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   if (pumpAttached) ledcWrite(PIN_PUMP, 0);
   else digitalWrite(PIN_PUMP, LOW);
-#else
-  if (pumpAttached) ledcWrite(0, 0);
-  else digitalWrite(PIN_PUMP, LOW);
-#endif
 }
 
 void stopAllOutputs() {
-  if (injTimer) esp_timer_stop(injTimer);
-  portENTER_CRITICAL(&injMux);
-  injRun = false;
-  injStarted = false;
-  injPulseTargetCount = 0;
-  injCountDone = false;
+  if (injectorTimer) esp_timer_stop(injectorTimer);
+  portENTER_CRITICAL(&injectorMux);
+  injectorRunning = false;
+  injectorCountDone = false;
+  injectorPulseTargetCount = 0;
   for (uint8_t i = 0; i < 4; ++i) {
-    injOpen[i] = false;
-    injNext[i] = 0;
-    injClose[i] = 0;
-    injPulseDone[i] = 0;
+    injectorOpen[i] = false;
+    injectorNext[i] = 0;
+    injectorClose[i] = 0;
+    injectorPulseDone[i] = 0;
   }
-  portEXIT_CRITICAL(&injMux);
+  portEXIT_CRITICAL(&injectorMux);
   injectorsOffRaw();
   pumpOffRaw();
-  digitalWrite(PIN_RAIL, LOW);
+  digitalWrite(PIN_RAIL, LOW); // Relay OFF: NC resistance-sense route selected.
 }
 
 void setPumpPercent(uint8_t percent) {
@@ -239,159 +277,150 @@ void setPumpPercent(uint8_t percent) {
     pumpOffRaw();
     return;
   }
-  const uint32_t maxDuty = (1UL << PUMP_PWM_BITS) - 1;
-  const uint32_t duty = (maxDuty * percent + 50) / 100;
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  const uint32_t maxDuty = (1UL << PUMP_PWM_BITS) - 1UL;
+  const uint32_t duty = (maxDuty * percent + 50UL) / 100UL;
   ledcWrite(PIN_PUMP, duty);
-#else
-  ledcWrite(0, duty);
-#endif
 }
 
-void IRAM_ATTR injectorTimerCallback(void *) {
-  for (uint8_t guard = 0; guard < 6; ++guard) {
-    bool active = false;
-    int32_t minDelta = 20000;
-    uint32_t now = 0;
+void injectorTimerCallback(void *) {
+  const uint32_t now = (uint32_t)esp_timer_get_time();
+  uint32_t minDelta = 20000U;
+  bool keepRunning = false;
 
-    portENTER_CRITICAL(&injMux);
-    if (injRun) {
-      active = true;
-      now = (uint32_t)esp_timer_get_time();
-      uint32_t rpm = injRpm < 100 ? 100 : injRpm;
-      const uint32_t period = 120000000UL / rpm;
-      const uint8_t mask = injMask;
-      uint32_t pulse = injPulseUs;
-      const uint32_t maxPulse = (period / 10) * 8;
-      if (pulse > maxPulse) pulse = maxPulse;
+  portENTER_CRITICAL(&injectorMux);
+  if (injectorRunning) {
+    const uint32_t rpm = injectorRpm < 100U ? 100U : injectorRpm;
+    const uint32_t period = 120000000UL / rpm;
+    const uint8_t mask = injectorMask;
+    uint32_t pulse = injectorPulseUs;
+    const uint32_t maxPulse = (period / 10U) * 8U;
+    if (pulse > maxPulse) pulse = maxPulse;
 
-      if (!injStarted) {
-        uint8_t count = 0;
-        for (uint8_t i = 0; i < 4; ++i) if ((mask >> i) & 1) ++count;
-        if (count == 0) count = 1;
-        uint8_t offset = 0;
-        for (uint8_t i = 0; i < 4; ++i) {
-          injOpen[i] = false;
-          if ((mask >> i) & 1) {
-            injNext[i] = now + 2000 + (uint32_t)((uint64_t)period * offset / count);
-            ++offset;
-          }
-        }
-        injStarted = true;
+    bool allCounted = injectorPulseTargetCount > 0;
+    for (uint8_t i = 0; i < 4; ++i) {
+      if (!(mask & (1U << i))) {
+        digitalWrite(INJ_PINS[i], LOW);
+        injectorOpen[i] = false;
+        injectorNext[i] = 0;
+        continue;
       }
 
-      bool countAllDone = injPulseTargetCount > 0;
+      if (injectorOpen[i] && (int32_t)(now - injectorClose[i]) >= 0) {
+        digitalWrite(INJ_PINS[i], LOW);
+        injectorOpen[i] = false;
+      }
+
+      if (!injectorOpen[i] && injectorNext[i] &&
+          (int32_t)(now - injectorNext[i]) >= 0) {
+        digitalWrite(INJ_PINS[i], HIGH);
+        injectorOpen[i] = true;
+        injectorClose[i] = now + pulse;
+        ++injectorPulseDone[i];
+        if (injectorPulseTargetCount > 0 &&
+            injectorPulseDone[i] >= injectorPulseTargetCount) {
+          injectorNext[i] = 0;
+        } else {
+          injectorNext[i] += period;
+          if ((int32_t)(now - injectorNext[i]) > 0) injectorNext[i] = now + period;
+        }
+      }
+
+      if (injectorPulseTargetCount > 0 &&
+          (injectorPulseDone[i] < injectorPulseTargetCount || injectorOpen[i]))
+        allCounted = false;
+
+      const uint32_t edge = injectorOpen[i] ? injectorClose[i] : injectorNext[i];
+      if (edge) {
+        int32_t delta = (int32_t)(edge - now);
+        if (delta < 20) delta = 20;
+        if ((uint32_t)delta < minDelta) minDelta = (uint32_t)delta;
+      }
+    }
+
+    if (allCounted) {
       for (uint8_t i = 0; i < 4; ++i) {
-        if (!((mask >> i) & 1)) {
-          digitalWrite(INJ_PINS[i], LOW);
-          injOpen[i] = false;
-          injNext[i] = 0;
-          continue;
-        }
-        if (injOpen[i] && (int32_t)(now - injClose[i]) >= 0) {
-          digitalWrite(INJ_PINS[i], LOW);
-          injOpen[i] = false;
-        }
-        if (!injOpen[i] && injNext[i] != 0 && (int32_t)(now - injNext[i]) >= 0) {
-          digitalWrite(INJ_PINS[i], HIGH);
-          injOpen[i] = true;
-          injClose[i] = now + pulse;
-          ++injPulseDone[i];
-          if (injPulseTargetCount > 0 && injPulseDone[i] >= injPulseTargetCount) {
-            injNext[i] = 0;
-          } else {
-            injNext[i] += period;
-            if ((int32_t)(now - injNext[i]) > 0) injNext[i] = now + period;
-          }
-        }
-        if (injPulseTargetCount > 0 &&
-            (injPulseDone[i] < injPulseTargetCount || injOpen[i])) {
-          countAllDone = false;
-        }
-        const uint32_t nextEdge = injOpen[i] ? injClose[i] : injNext[i];
-        if (nextEdge != 0) {
-          const int32_t delta = (int32_t)(nextEdge - now);
-          if (delta < minDelta) minDelta = delta;
-        }
+        digitalWrite(INJ_PINS[i], LOW);
+        injectorOpen[i] = false;
       }
-      if (countAllDone) {
-        for (uint8_t i = 0; i < 4; ++i) {
-          digitalWrite(INJ_PINS[i], LOW);
-          injOpen[i] = false;
-        }
-        injRun = false;
-        injCountDone = true;
-      }
+      injectorRunning = false;
+      injectorCountDone = true;
     }
-    portEXIT_CRITICAL(&injMux);
-
-    if (!active || injCountDone) return;
-    if (minDelta < 20) minDelta = 20;
-    if (minDelta > 160) {
-      esp_timer_start_once(injTimer, (uint64_t)(minDelta - 120));
-      return;
-    }
-    const uint32_t target = now + (uint32_t)minDelta;
-    while ((int32_t)(target - (uint32_t)esp_timer_get_time()) > 0) { }
+    keepRunning = injectorRunning;
   }
-  esp_timer_start_once(injTimer, 20);
+  portEXIT_CRITICAL(&injectorMux);
+
+  if (keepRunning) esp_timer_start_once(injectorTimer, minDelta);
 }
 
-void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask, uint32_t pulseCount) {
-  if (!outputsReady() || !injTimer || (mask & 0x0F) == 0) return;
-  // Stop only injector timing; keep the pump PWM set by the current stage.
-  esp_timer_stop(injTimer);
-  portENTER_CRITICAL(&injMux);
-  injRun = false;
-  injStarted = false;
-  for (uint8_t i = 0; i < 4; ++i) {
-    injOpen[i] = false;
-    injNext[i] = 0;
-    injClose[i] = 0;
-  }
-  portEXIT_CRITICAL(&injMux);
+bool startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask, uint32_t pulseCount) {
+  if (!outputsReady() || !injectorTimer || !(mask & 0x0F)) return false;
+  esp_timer_stop(injectorTimer);
   injectorsOffRaw();
-  digitalWrite(PIN_RAIL, HIGH);
-  injRpm = rpm;
-  injPulseUs = pulseUs;
-  injMask = mask & 0x0F;
-  portENTER_CRITICAL(&injMux);
-  injPulseTargetCount = pulseCount;
-  injCountDone = false;
-  for (uint8_t i = 0; i < 4; ++i) injPulseDone[i] = 0;
-  injStarted = false;
-  injRun = true;
-  portEXIT_CRITICAL(&injMux);
-  esp_timer_start_once(injTimer, 200);
+  digitalWrite(PIN_RAIL, HIGH); // Connect common injector positive rail to +12V.
+  portENTER_CRITICAL(&injectorMux);
+  injectorRunning = false;
+  injectorCountDone = false;
+  injectorRpm = rpm;
+  injectorPulseUs = pulseUs;
+  injectorMask = mask & 0x0F;
+  injectorPulseTargetCount = pulseCount;
+  for (uint8_t i = 0; i < 4; ++i) {
+    injectorOpen[i] = false;
+    injectorNext[i] = 0;
+    injectorClose[i] = 0;
+    injectorPulseDone[i] = 0;
+  }
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < 4; ++i) if (injectorMask & (1U << i)) ++count;
+  uint8_t ordinal = 0;
+  const uint32_t now = (uint32_t)esp_timer_get_time();
+  const uint32_t period = 120000000UL / max((uint32_t)100U, (uint32_t)rpm);
+  for (uint8_t i = 0; i < 4; ++i) {
+    if (injectorMask & (1U << i)) {
+      injectorNext[i] = now + 2000U + (uint32_t)((uint64_t)period * ordinal / count);
+      ++ordinal;
+    }
+  }
+  injectorRunning = true;
+  portEXIT_CRITICAL(&injectorMux);
+  if (esp_timer_start_once(injectorTimer, 200U) != ESP_OK) {
+    stopAllOutputs();
+    faultText = "INJECTOR_TIMER_START";
+    return false;
+  }
+  return true;
 }
 
 bool validateProgram(const ProgramData &p, String &why) {
-  if (p.schemaVersion != PROGRAM_SCHEMA_VERSION) { why = "SCHEMA_VERSION"; return false; }
-  if (p.stageCount == 0 || p.stageCount > MAX_STAGES) { why = "STAGE_COUNT"; return false; }
+  if (!p.stageCount || p.stageCount > MAX_STAGES) {
+    why = "STAGE_COUNT";
+    return false;
+  }
   uint64_t total = 0;
   for (uint8_t i = 0; i < p.stageCount; ++i) {
     const ProgramStage &s = p.stages[i];
-    if (s.durationMs < 1000 || s.durationMs > 900000) { why = "STAGE_DURATION"; return false; }
+    if (s.durationMs < 1000UL || s.durationMs > 900000UL) {
+      why = "STAGE_DURATION";
+      return false;
+    }
     total += s.durationMs;
-    if (total > 3600000ULL) { why = "PROGRAM_DURATION"; return false; }
-    if (s.pumpPct > 100) { why = "PUMP_PWM"; return false; }
-    if (s.type == STAGE_PUMP) {
-      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pulseCount != 0) { why = "PUMP_STAGE_FORMAT"; return false; }
-    } else if (s.type == STAGE_INJECT) {
-      if (s.rpm < 300 || s.rpm > 6500) { why = "RPM_RANGE"; return false; }
-      if (s.pulseUs < 500 || s.pulseUs > 20000) { why = "PULSE_RANGE"; return false; }
-      if ((s.mask & 0x0F) == 0 || (s.mask & 0xF0) != 0) { why = "INJECTOR_MASK"; return false; }
-      if (s.pulseCount > 100000UL) { why = "PULSE_COUNT"; return false; }
-      if (s.pulseCount > 0) {
-        const uint64_t periodUs = 120000000ULL / s.rpm;
-        const uint64_t requiredUs = (uint64_t)s.pulseCount * periodUs + periodUs;
-        if (requiredUs > (uint64_t)s.durationMs * 1000ULL) {
-          why = "PULSE_COUNT_EXCEEDS_STAGE_TIME";
-          return false;
-        }
+    if (total > 3600000ULL || s.pumpPct > 100U) {
+      why = "PROGRAM_LIMIT";
+      return false;
+    }
+    if (s.type == STAGE_PUMP || s.type == STAGE_WAIT) {
+      if (s.rpm || s.pulseUs || s.mask || s.pulseCount) {
+        why = "STAGE_FORMAT";
+        return false;
       }
-    } else if (s.type == STAGE_WAIT) {
-      if (s.rpm != 0 || s.pulseUs != 0 || s.mask != 0 || s.pumpPct != 0 || s.pulseCount != 0) { why = "WAIT_STAGE_FORMAT"; return false; }
+    } else if (s.type == STAGE_INJECT) {
+      if (s.rpm < 300U || s.rpm > 6500U ||
+          s.pulseUs < 500U || s.pulseUs > 20000U ||
+          !(s.mask & 0x0F) || (s.mask & 0xF0) ||
+          s.pulseCount > 100000UL) {
+        why = "INJECT_STAGE";
+        return false;
+      }
     } else {
       why = "STAGE_TYPE";
       return false;
@@ -401,398 +430,153 @@ bool validateProgram(const ProgramData &p, String &why) {
   return true;
 }
 
+void applyStage(const ProgramStage &s) {
+  if (s.type == STAGE_WAIT) {
+    stopAllOutputs();
+    return;
+  }
+  if (!outputsReady()) {
+    stopAllOutputs();
+    runState = RUN_FAULT;
+    faultText = "OUTPUTS_LOCKED";
+    return;
+  }
+  setPumpPercent(s.pumpPct);
+  if (s.type == STAGE_PUMP) {
+    injectorsOffRaw();
+    digitalWrite(PIN_RAIL, LOW); // Pump-only stage: no injector positive feed.
+    return;
+  }
+  if (!startInjectorPulse(s.rpm, s.pulseUs, s.mask, s.pulseCount)) {
+    runState = RUN_FAULT;
+    faultText = "INJECTOR_START_FAILED";
+  }
+}
+
+bool startProgram(const ProgramData &p, bool flowMode) {
+  String why;
+  if (!validateProgram(p, why)) {
+    faultText = "INVALID_" + why;
+    return false;
+  }
+  bool needsPower = false;
+  for (uint8_t i = 0; i < p.stageCount; ++i) {
+    if (p.stages[i].type == STAGE_PUMP || p.stages[i].type == STAGE_INJECT)
+      needsPower = true;
+  }
+  if (needsPower && !outputsReady()) {
+    faultText = "OUTPUTS_LOCKED";
+    return false;
+  }
+
+  activeProgram = p;
+  for (uint8_t i = 0; i < activeProgram.stageCount; ++i) {
+    if (activeProgram.stages[i].type == STAGE_INJECT)
+      activeProgram.stages[i].mask &= healthyInjectorMask;
+  }
+  for (uint8_t i = 0; i < activeProgram.stageCount; ++i) {
+    if (activeProgram.stages[i].type == STAGE_INJECT &&
+        !activeProgram.stages[i].mask) {
+      faultText = "NO_HEALTHY_INJECTOR";
+      return false;
+    }
+  }
+
+  stopAllOutputs();
+  currentStage = 0;
+  stageStartedAt = millis();
+  runRemainingMs = activeProgram.stages[0].durationMs;
+  expectsFlowReadings = flowMode;
+  runState = RUNNING;
+  screen = SCREEN_RUN;
+  faultText = "NONE";
+  applyStage(activeProgram.stages[0]);
+  return runState == RUNNING;
+}
+
+void tickEngine() {
+  if (runState != RUNNING) return;
+  if (currentStage >= activeProgram.stageCount) {
+    stopAllOutputs();
+    runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
+    return;
+  }
+  const uint32_t elapsed = millis() - stageStartedAt;
+  const ProgramStage &stage = activeProgram.stages[currentStage];
+  runRemainingMs = elapsed >= stage.durationMs ? 0 : stage.durationMs - elapsed;
+
+  bool pulseComplete = false;
+  portENTER_CRITICAL(&injectorMux);
+  pulseComplete = injectorCountDone;
+  portEXIT_CRITICAL(&injectorMux);
+
+  if (elapsed >= stage.durationMs || pulseComplete) {
+    stopAllOutputs();
+    ++currentStage;
+    if (currentStage >= activeProgram.stageCount) {
+      runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
+      runRemainingMs = 0;
+      return;
+    }
+    stageStartedAt = millis();
+    runRemainingMs = activeProgram.stages[currentStage].durationMs;
+    applyStage(activeProgram.stages[currentStage]);
+  }
+}
+
+// ------------------------ PROGRAM PROFILES ------------------------
 ProgramData makeNormalProgram() {
   ProgramData p = {};
-  p.schemaVersion = PROGRAM_SCHEMA_VERSION;
-  p.programVersion = 1;
   p.stageCount = 13;
-  p.stages[0] = {STAGE_PUMP, 0, DEFAULT_PUMP_PWM, 0, 0, 0, NORMAL_PRIME_MS, 0};
+  p.stages[0] = {STAGE_PUMP, 0, 50, 0, 0, 0, NORMAL_PRIME_MS, 0};
   for (uint8_t i = 0; i < 12; ++i) {
     p.stages[i + 1] = {
-      STAGE_INJECT, 0x0F, DEFAULT_PUMP_PWM, 0,
+      STAGE_INJECT, 0x0F, 50, 0,
       NORMAL_RPM[i], NORMAL_PULSE_US[i], NORMAL_STEP_MS, 0
     };
   }
   return p;
 }
 
-// V5 TST_FULL flow profile: five 3-second RPM/pulse steps (15 seconds total).
-static const uint16_t FLOW_RPM[5] = {2000, 3000, 4000, 5000, 6000};
-static const uint16_t FLOW_PULSE_US[5] = {3000, 5000, 7000, 9000, 10000};
-static constexpr uint8_t FLOW_CYCLES = 4; // V5 default cfg.timeSec = 60 seconds
-static constexpr uint8_t FLOW_STAGE_COUNT = 5 * FLOW_CYCLES;
-static constexpr uint32_t FLOW_CYCLE_MS = 15000;
-static constexpr uint32_t FLOW_TOTAL_MS = FLOW_CYCLE_MS * FLOW_CYCLES;
-static constexpr uint32_t FLOW_STEP_MS = FLOW_CYCLE_MS / 5;
-
 ProgramData makeFlowProgram() {
   ProgramData p = {};
-  p.schemaVersion = PROGRAM_SCHEMA_VERSION;
-  p.programVersion = 1;
-  p.stageCount = FLOW_STAGE_COUNT;
-  for (uint8_t i = 0; i < FLOW_STAGE_COUNT; ++i) {
-    const uint8_t profileIndex = i % 5;
+  p.stageCount = 5U * FLOW_CYCLES;
+  for (uint8_t i = 0; i < p.stageCount; ++i) {
+    const uint8_t k = i % 5U;
     p.stages[i] = {
-      STAGE_INJECT, 0x0F, DEFAULT_PUMP_PWM, 0,
-      FLOW_RPM[profileIndex], FLOW_PULSE_US[profileIndex], FLOW_STEP_MS, 0
+      STAGE_INJECT, 0x0F, 50, 0,
+      FLOW_RPM[k], FLOW_PULSE_US[k], FLOW_STEP_MS, 0
     };
   }
   return p;
 }
 
-bool saveProgramSlot(uint8_t slot, const ProgramData &p) {
-  if (slot > 3) return false;
-  char key[8];
-  snprintf(key, sizeof(key), "slot%u", slot);
-  prefs.begin("programs", false);
-  const size_t wrote = prefs.putBytes(key, &p, sizeof(p));
-  prefs.end();
-  return wrote == sizeof(p);
-}
-
-bool loadProgramSlot(uint8_t slot, ProgramData &p) {
-  if (slot > 3) return false;
-  char key[8];
-  snprintf(key, sizeof(key), "slot%u", slot);
-  prefs.begin("programs", true);
-  const size_t storedLength = prefs.getBytesLength(key);
-
-  if (storedLength == sizeof(p)) {
-    const size_t got = prefs.getBytes(key, &p, sizeof(p));
-    prefs.end();
-    return got == sizeof(p);
-  }
-
-  // Migrate records written by the previous 16-stage layout without erasing them.
-  if (storedLength == sizeof(ProgramDataV2_16)) {
-    ProgramDataV2_16 oldData = {};
-    const size_t got = prefs.getBytes(key, &oldData, sizeof(oldData));
-    prefs.end();
-    if (got != sizeof(oldData) || oldData.schemaVersion != PROGRAM_SCHEMA_VERSION ||
-        oldData.stageCount == 0 || oldData.stageCount > 16) return false;
-
-    p = {};
-    p.schemaVersion = oldData.schemaVersion;
-    p.programVersion = oldData.programVersion;
-    p.stageCount = oldData.stageCount;
-    memcpy(p.stages, oldData.stages, oldData.stageCount * sizeof(ProgramStage));
-    String why;
-    return validateProgram(p, why);
-  }
-
-  prefs.end();
-  return false;
-}
-
-void enterFault(const String &reason) {
-  stopAllOutputs();
-  runState = RUN_FAULT;
-  faultText = reason;
-  smartRun = false;
-}
-
-bool expectsFlowReadings = false;
-
-bool startProgram(const ProgramData &p, bool fromSmart, bool flowMode = false) {
-  String why;
-  if (!validateProgram(p, why)) {
-    faultText = "INVALID_" + why;
-    return false;
-  }
-  bool needsPowerOutputs = false;
-  for (uint8_t i = 0; i < p.stageCount; ++i) {
-    if (p.stages[i].type == STAGE_PUMP || p.stages[i].type == STAGE_INJECT) {
-      needsPowerOutputs = true;
-      break;
-    }
-  }
-  if (needsPowerOutputs && !outputsReady()) {
-    faultText = "OUTPUTS_LOCKED";
-    return false;
-  }
-  if (fromSmart && (!phoneModeActive || lastHeartbeatAt == 0 ||
-                    millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS)) {
-    faultText = "PHONE_TIMEOUT";
-    return false;
-  }
-  // Hard interlocks are intentionally checked in firmware, not entrusted to Android.
-  stopAllOutputs();
-  activeProgram = p;
-  currentStage = 0;
-  stageStartedAt = millis();
-  runRemainingMs = p.stages[0].durationMs;
-  runState = RUNNING;
-  smartRun = fromSmart;
-  expectsFlowReadings = flowMode;
-  faultText = "NONE";
-  applyStage(activeProgram.stages[0]);
-  return true;
-}
-
-void applyStage(const ProgramStage &s) {
-  if (s.type == STAGE_WAIT) {
-    stopAllOutputs();
-    return;
-  }
-  if (!outputsReady()) { stopAllOutputs(); return; }
-  setPumpPercent(s.pumpPct);
-  if (s.type == STAGE_INJECT) {
-    startInjectorPulse(s.rpm, s.pulseUs, s.mask, s.pulseCount);
-  } else {
-    if (injTimer) esp_timer_stop(injTimer);
-    portENTER_CRITICAL(&injMux);
-    injRun = false;
-    injStarted = false;
-    injPulseTargetCount = 0;
-    injCountDone = false;
-    portEXIT_CRITICAL(&injMux);
-    injectorsOffRaw();
-    digitalWrite(PIN_RAIL, LOW);
-  }
-}
-
-void beginCurrentStage() {
-  if (currentStage >= activeProgram.stageCount) {
-    stopAllOutputs();
-    runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
-    return;
-  }
-  stageStartedAt = millis();
-  runRemainingMs = activeProgram.stages[currentStage].durationMs;
-  applyStage(activeProgram.stages[currentStage]);
-}
-
-void tickEngine() {
-  if (runState != RUNNING) return;
-  if (smartRun && (lastHeartbeatAt == 0 || millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS)) {
-    enterFault("PHONE_TIMEOUT");
-    return;
-  }
-  const uint32_t elapsed = millis() - stageStartedAt;
-  const ProgramStage &s = activeProgram.stages[currentStage];
-  runRemainingMs = elapsed >= s.durationMs ? 0 : s.durationMs - elapsed;
-  const bool countComplete = (s.type == STAGE_INJECT && s.pulseCount > 0 && injCountDone);
-  if (elapsed >= s.durationMs || countComplete) {
-    stopAllOutputs();
-    ++currentStage;
-    if (currentStage >= activeProgram.stageCount) {
-      runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
-      return;
-    }
-    beginCurrentStage();
-  }
-}
-
-// ------------------------ WIFI / HTTP API ------------------------
-String apPassword;
-const char *AP_SSID = "INJECTOR-PRO";
-
-String makeApPassword() {
-  netPrefs.begin("network", false);
-  String value = netPrefs.getString("ap_pass", "");
-  if (value.length() < 12) {
-    const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    value = "";
-    for (uint8_t i = 0; i < 12; ++i) value += alphabet[esp_random() % (sizeof(alphabet) - 1)];
-    netPrefs.putString("ap_pass", value);
-  }
-  netPrefs.end();
-  return value;
-}
-
-void sendJson(int code, const String &body) {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
-  server.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  server.send(code, "application/json; charset=utf-8", body);
-}
-
-void handleHealth() {
-  const char *state = runState == RUNNING ? "RUNNING" :
-                      runState == RUN_WAIT_VOLUME ? "WAIT_VOLUME" :
-                      runState == RUN_FAULT ? "FAULT" :
-                      runState == RUN_FINISHED ? "FINISHED" : "IDLE";
-  String json = "{\"device\":\"INJECTOR-PRO\",\"firmware\":\"0.1.0\",";
-  json += "\"ssid\":\"" + String(AP_SSID) + "\",";
-  json += "\"ip\":\"192.168.4.1\",";
-  json += "\"clients\":" + String(WiFi.softAPgetStationNum()) + ",";
-  json += "\"phone_mode\":" + String(phoneModeActive ? "true" : "false") + ",";
-  json += "\"state\":\"" + String(state) + "\",";
-  json += "\"stage\":" + String(currentStage) + ",";
-  json += "\"remaining_ms\":" + String(runRemainingMs) + ",";
-  json += "\"outputs_ready\":" + String(outputsReady() ? "true" : "false") + ",";
-  json += "\"fault\":\"" + faultText + "\"}";
-  sendJson(200, json);
-}
-
-void handleHeartbeat() {
-  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0) {
-    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_NOT_ACTIVE\"}");
-    return;
-  }
-  lastHeartbeatAt = millis();
-  sendJson(200, "{\"ok\":true,\"heartbeat_ms\":1000}");
-}
-
-bool parseStageCsv(const String &csv, ProgramStage &s) {
-  unsigned int type = 0, rpm = 0, pulse = 0, mask = 0, pump = 0;
-  unsigned long duration = 0;
-  unsigned long pulseCount = 0;
-  const int countWithPulseCount = sscanf(csv.c_str(), "%u,%u,%u,%lu,%u,%u,%lu",
-                            &type, &rpm, &pulse, &duration, &mask, &pump, &pulseCount);
-  if (countWithPulseCount != 7 || type > 255 || rpm > 65535 || pulse > 65535 ||
-      mask > 255 || pump > 255 || pulseCount > 100000UL) return false;
-  s = {(uint8_t)type, (uint8_t)mask, (uint8_t)pump, 0,
-       (uint16_t)rpm, (uint16_t)pulse, (uint32_t)duration, (uint32_t)pulseCount};
-  return true;
-}
-
-void handleProgramUpload() {
-  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0) {
-    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_NOT_ACTIVE\"}");
-    return;
-  }
-  if (runState == RUNNING) {
-    sendJson(409, "{\"ok\":false,\"error\":\"DEVICE_BUSY\"}");
-    return;
-  }
-  ProgramData incoming = {};
-  incoming.schemaVersion = server.arg("schema_version").toInt();
-  incoming.programVersion = server.arg("version").toInt();
-  incoming.stageCount = server.arg("stage_count").toInt();
-  const int slot = server.arg("program_id").toInt();
-  if (slot < 0 || slot > 3 || incoming.stageCount == 0 || incoming.stageCount > MAX_STAGES) {
-    sendJson(400, "{\"ok\":false,\"error\":\"PROGRAM_HEADER\"}");
-    return;
-  }
-  for (uint8_t i = 0; i < incoming.stageCount; ++i) {
-    const String key = "stage" + String(i);
-    if (!server.hasArg(key) || !parseStageCsv(server.arg(key), incoming.stages[i])) {
-      sendJson(400, "{\"ok\":false,\"error\":\"STAGE_PARSE\",\"index\":" + String(i) + "}");
-      return;
-    }
-  }
-  String why;
-  if (!validateProgram(incoming, why)) {
-    sendJson(422, "{\"ok\":false,\"error\":\"" + why + "\"}");
-    return;
-  }
-  if (!saveProgramSlot((uint8_t)slot, incoming)) {
-    sendJson(500, "{\"ok\":false,\"error\":\"NVS_WRITE\"}");
-    return;
-  }
-  sendJson(200, "{\"ok\":true,\"committed\":true,\"program_id\":" + String(slot) +
-                 ",\"version\":" + String(incoming.programVersion) + "}");
-}
-
 ProgramData makeManualProgram() {
   ProgramData p = {};
-  p.schemaVersion = PROGRAM_SCHEMA_VERSION;
-  p.programVersion = 1;
   p.stageCount = 1;
-  const uint16_t rpm = constrain(server.arg("rpm").toInt(), 300, 6500);
-  const uint16_t pulse = constrain(server.arg("pulse_us").toInt(), 500, 20000);
-  const uint32_t duration = (uint32_t)constrain(server.arg("duration_sec").toInt(), 10, 900) * 1000UL;
-  const uint8_t mask = constrain(server.arg("mask").toInt(), 1, 15);
-  const uint8_t pump = constrain(server.arg("pump_pwm").toInt(), 0, 100);
-  p.stages[0] = {STAGE_INJECT, mask, pump, 0, rpm, pulse, duration, 0};
+  p.stages[0] = {
+    STAGE_INJECT, 0x0F, manualCfg.pumpPct, 0,
+    manualCfg.rpm, manualCfg.pulseUs,
+    (uint32_t)manualCfg.durationSec * 1000UL, 0
+  };
   return p;
 }
 
-void setPhoneRunScreen();
-
-void handleStartRequest() {
-  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0 ||
-      lastHeartbeatAt == 0 || millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
-    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_OR_HEARTBEAT_REQUIRED\"}");
-    return;
-  }
-  if (runState == RUNNING) {
-    sendJson(409, "{\"ok\":false,\"error\":\"DEVICE_BUSY\"}");
-    return;
-  }
-  const String mode = server.arg("mode");
+ProgramData makeLeakProgram() {
   ProgramData p = {};
-  bool flowMode = false;
-  if (mode == "normal") {
-    if (!loadProgramSlot(0, p)) p = makeNormalProgram();
-  } else if (mode == "manual") {
-    p = makeManualProgram();
-  } else if (mode == "flow") {
-    flowMode = true;
-    p = makeFlowProgram();
-  } else if (mode == "leak") {
-    p.schemaVersion = PROGRAM_SCHEMA_VERSION;
-    p.programVersion = 1;
-    p.stageCount = 1;
-    p.stages[0] = {STAGE_WAIT, 0, 0, 0, 0, 0, 60000UL, 0};
-  } else {
-    sendJson(400, "{\"ok\":false,\"error\":\"UNKNOWN_MODE\"}");
-    return;
-  }
-  const bool fromSmart = true;
-  if (!startProgram(p, fromSmart, flowMode)) {
-    const int code = faultText == "OUTPUTS_LOCKED" ? 423 : 422;
-    sendJson(code, "{\"ok\":false,\"error\":\"" + faultText + "\"}");
-    return;
-  }
-  setPhoneRunScreen();
-  sendJson(200, "{\"ok\":true,\"state\":\"RUNNING\"}");
+  p.stageCount = 2;
+  p.stages[0] = {STAGE_PUMP, 0, 100, 0, 0, 0, LEAK_PUMP_ON_MS, 0};
+  p.stages[1] = {STAGE_WAIT, 0, 0, 0, 0, 0, LEAK_HOLD_MS, 0};
+  return p;
 }
 
-void handleStopRequest() {
-  stopAllOutputs();
-  runState = RUN_IDLE;
-  smartRun = false;
-  stopUiPending = true;
-  faultText = "STOPPED_BY_USER";
-  sendJson(200, "{\"ok\":true,\"state\":\"STOPPED\"}");
-}
-
-void setupNetwork() {
-  apPassword = makeApPassword();
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, apPassword.c_str(), 6, false, 1);
-  server.on("/api/health", HTTP_GET, handleHealth);
-  server.on("/api/heartbeat", HTTP_POST, handleHeartbeat);
-  server.on("/api/program", HTTP_POST, handleProgramUpload);
-  server.on("/api/start", HTTP_POST, handleStartRequest);
-  server.on("/api/stop", HTTP_POST, handleStopRequest);
-  server.onNotFound([]() { sendJson(404, "{\"ok\":false,\"error\":\"NOT_FOUND\"}"); });
-  server.begin();
-}
-
-// ------------------------ OLED UI / INPUT ------------------------
-enum Screen : uint8_t {
-  SCREEN_HOME, SCREEN_MENU, SCREEN_MODE, SCREEN_NORMAL_STEPS,
-  SCREEN_MANUAL, SCREEN_FLOW_VALUES, SCREEN_LEAK_P1,
-  SCREEN_LEAK_WAIT, SCREEN_LEAK_P2, SCREEN_LEAK_RESULT,
-  SCREEN_RUN, SCREEN_PHONE, SCREEN_LOCKED
-};
-Screen screen = SCREEN_HOME;
-uint8_t selectedMode = 0;
-uint8_t selectedAction = 0;
-uint8_t selectedStep = 0;
-uint8_t manualField = 0;
-uint8_t flowChannel = 0;
-uint16_t flowVolumeTenthMl[4] = {0, 0, 0, 0};
-int16_t pressureP1 = 500;
-int16_t pressureP2 = 500;
-int16_t pressureLimit = 30; // 0.30 bar: legacy reference only; confirm actual limit before use.
-uint32_t leakWaitStarted = 0;
-uint32_t leakRemainingMs = 60000;
-String uiMessage = "READY";
-
-// Four physical keys, active-low with INPUT_PULLUP. Short presses are
-// reported after release; a consumed long-press never also creates a short press.
+// ------------------------ BUTTONS ------------------------
 struct DebouncedButton {
   uint8_t pin;
   bool stablePressed = false;
   bool lastRaw = false;
   bool clickEvent = false;
-  bool holdConsumed = false;
   uint32_t changedAt = 0;
-  uint32_t pressedAt = 0;
 
   explicit DebouncedButton(uint8_t p) : pin(p) {}
 
@@ -801,7 +585,6 @@ struct DebouncedButton {
     const bool raw = digitalRead(pin) == LOW;
     stablePressed = lastRaw = raw;
     changedAt = millis();
-    if (raw) pressedAt = changedAt;
   }
 
   void update() {
@@ -811,15 +594,9 @@ struct DebouncedButton {
       lastRaw = raw;
       changedAt = now;
     }
-    if (now - changedAt >= 25 && stablePressed != raw) {
+    if (now - changedAt >= 25U && stablePressed != raw) {
       stablePressed = raw;
-      if (stablePressed) {
-        pressedAt = now;
-        holdConsumed = false;
-      } else {
-        if (!holdConsumed) clickEvent = true;
-        holdConsumed = false;
-      }
+      if (!stablePressed) clickEvent = true;
     }
   }
 
@@ -828,16 +605,6 @@ struct DebouncedButton {
     clickEvent = false;
     return result;
   }
-
-  bool heldFor(uint32_t durationMs) const {
-    return stablePressed && !holdConsumed &&
-           (uint32_t)(millis() - pressedAt) >= durationMs;
-  }
-
-  void consumeHold() {
-    holdConsumed = true;
-    clickEvent = false;
-  }
 };
 
 DebouncedButton nextButton(PIN_NEXT);
@@ -845,255 +612,250 @@ DebouncedButton prevButton(PIN_PREV);
 DebouncedButton okButton(PIN_OK);
 DebouncedButton backButton(PIN_BACK);
 
-void drawFa(const FaImg &img, int16_t right, int16_t y, uint16_t color = WHITE) {
-  display.drawBitmap(right - img.w + 1, y, img.data, img.w, img.h, color);
-}
-void drawFaCenter(const FaImg &img, int16_t y, uint16_t color = WHITE) {
-  display.drawBitmap((128 - img.w) / 2, y, img.data, img.w, img.h, color);
-}
-void drawNumber(int16_t x, int16_t y, long value) {
-  display.setTextSize(1);
-  display.setTextColor(WHITE);
-  display.setCursor(x, y);
-  display.print(value);
-}
-void drawNumber1(int16_t x, int16_t y, uint16_t value) {
-  display.setTextSize(1);
-  display.setTextColor(WHITE);
-  display.setCursor(x, y);
-  display.print(value / 10);
-  display.print('.');
-  display.print(value % 10);
-}
-void drawPressure(int16_t x, int16_t y, int16_t valueBarX100) {
-  display.setTextSize(1);
-  display.setTextColor(WHITE);
-  display.setCursor(x, y);
-  display.print(valueBarX100 / 100);
-  display.print('.');
-  const int remainder = abs(valueBarX100 % 100);
-  if (remainder < 10) display.print('0');
-  display.print(remainder);
-}
+// ------------------------ DISPLAY HELPERS ------------------------
 void drawTitle(const char *rightText) {
   display.setTextSize(1);
   display.setTextColor(WHITE);
   display.setCursor(0, 0);
   display.print("INJECTOR PRO");
-  display.setCursor(83, 0);
+  display.setCursor(90, 0);
   display.print(rightText);
   display.drawFastHLine(0, 10, 128, WHITE);
-}
-void drawModeName(uint8_t mode, int16_t y, uint16_t color = WHITE) {
-  switch (mode) {
-    case 0: drawFa(FA_T_CLEAN, 124, y, color); break;
-    case 1: drawFa(FA_T_MANUAL, 124, y, color); break;
-    case 2: drawFa(UM_N_FLOW1, 124, y, color); break;
-    case 3: drawFa(FA_T_LEAK, 124, y, color); break;
-  }
 }
 
 void drawHome() {
   display.clearDisplay();
-  display.setTextColor(WHITE);
   display.setTextSize(1);
-  display.setCursor(20, 0);
+  display.setTextColor(WHITE);
+  display.setCursor(21, 8);
   display.print("INJECTOR PRO");
-  display.drawFastHLine(0, 11, 128, WHITE);
-  display.setCursor(2, 17);
-  display.print("MODE: STANDALONE");
-  display.setCursor(2, 30);
+  display.drawFastHLine(0, 21, 128, WHITE);
+  display.setCursor(8, 31);
+  display.print("STANDALONE MODE");
+  display.setCursor(8, 48);
   display.print("OK: OPEN MENU");
-  display.setCursor(2, 42);
-  display.print("HOLD OK 10s: PHONE");
-  display.setCursor(2, 56);
-  display.print("NEXT/PREV: MENU");
   display.display();
 }
 
 void drawMenu() {
+  static const char *names[4] = {
+    "NORMAL WASH", "MANUAL WASH", "FLOW TEST", "LEAK TEST"
+  };
   display.clearDisplay();
   drawTitle("MENU");
-  const uint8_t top = selectedMode > 2 ? selectedMode - 2 : 0;
-  for (uint8_t row = 0; row < 3; ++row) {
-    const uint8_t index = top + row;
-    if (index >= 4) break;
-    const int16_t y = 14 + row * 16;
-    if (index == selectedMode) display.fillRect(0, y - 1, 128, 16, WHITE);
-    drawModeName(index, y, index == selectedMode ? BLACK : WHITE);
-    if (index == selectedMode) {
-      display.setTextColor(BLACK);
-      display.setCursor(2, y + 4);
-      display.print(">");
-      display.setTextColor(WHITE);
-    }
-  }
+  display.setTextSize(1);
+  display.setCursor(2, 19);
+  display.print("SELECT FUNCTION");
+  display.drawRect(5, 30, 118, 19, WHITE);
+  display.setTextSize(1);
+  display.setCursor(12, 36);
+  display.print("< ");
+  display.print(names[selectedMode]);
+  display.print(" >");
+  display.setCursor(3, 56);
+  display.print("NEXT/PREV  OK:SELECT");
   display.display();
 }
 
-void drawModeScreen() {
+void drawNormalScreen() {
   display.clearDisplay();
-  drawModeName(selectedMode, 0);
-  display.drawFastHLine(0, 17, 128, WHITE);
-  const FaImg *actions[3] = {&FA_W_START, &FA_T_CUSTOM, &FA_S_BACK};
-  for (uint8_t i = 0; i < 3; ++i) {
-    const int y = 21 + i * 14;
-    if (selectedAction == i) display.fillRect(0, y - 1, 128, 13, WHITE);
-    drawFa(*actions[i], 124, y, selectedAction == i ? BLACK : WHITE);
-  }
-  display.setTextColor(WHITE);
-  display.setCursor(0, 59);
-  display.print("UP/DN MOVE  OK SELECT");
+  drawTitle("NORMAL");
+  display.setCursor(3, 17);
+  display.print("12-STEP CLEANING PROFILE");
+  display.setCursor(3, 30);
+  display.print("10s PUMP PRIME");
+  display.setCursor(3, 42);
+  display.print("12 x 20s INJECTION STEPS");
+  display.setCursor(3, 57);
+  display.print("OK: CHECK / START");
   display.display();
 }
 
-void drawNormalSteps() {
+void drawManualScreen() {
+  static const char *labels[4] = {"RPM", "PULSE US", "TIME SEC", "PUMP %"};
+  const uint16_t values[4] = {
+    manualCfg.rpm, manualCfg.pulseUs, manualCfg.durationSec, manualCfg.pumpPct
+  };
   display.clearDisplay();
-  drawModeName(0, 0);
-  display.drawFastHLine(0, 17, 128, WHITE);
-  drawFa(FA_C_STEPS, 124, 22);
-  drawNumber(3, 25, selectedStep + 1);
-  display.setCursor(22, 25);
-  display.print("/12");
-  drawFa(FA_L_RPM, 124, 38);
-  drawNumber(3, 41, NORMAL_RPM[selectedStep]);
-  drawFa(FA_L_PULSE, 124, 50);
-  drawNumber(3, 53, NORMAL_PULSE_US[selectedStep]);
-  display.setCursor(48, 53);
-  display.print("us");
-  display.display();
-}
-
-void drawManual() {
-  display.clearDisplay();
-  drawModeName(1, 0);
-  display.drawFastHLine(0, 17, 128, WHITE);
-  const FaImg *labels[4] = {&FA_L_RPM, &FA_L_PULSE, &FA_C_TIMES, &FA_L_PUMP};
-  const uint16_t values[4] = {manualCfg.rpm, manualCfg.pulseUs, manualCfg.durationSec, manualCfg.pumpPct};
-  drawFa(*labels[manualField], 124, 23);
+  drawTitle("MANUAL");
+  display.setCursor(3, 17);
+  display.print("SET ");
+  display.print(labels[manualField]);
   display.setTextSize(2);
-  display.setTextColor(WHITE);
-  display.setCursor(4, 43);
+  display.setCursor(7, 31);
   display.print(values[manualField]);
   display.setTextSize(1);
-  display.setCursor(0, 60);
-  display.print("UP/DN:VALUE OK:NEXT/RUN");
+  display.setCursor(3, 57);
+  display.print("NEXT/PREV:VALUE OK:NEXT");
   display.display();
 }
 
-void drawFlowValues() {
+void drawFlowScreen() {
   display.clearDisplay();
-  drawModeName(2, 0);
-  display.drawFastHLine(0, 17, 128, WHITE);
-  drawFa(FA_L_INJ, 124, 22);
-  drawNumber(3, 25, flowChannel + 1);
-  display.setCursor(21, 25);
-  display.print("/4");
-  drawFa(FA_C_TIMES, 124, 38);
-  drawNumber1(4, 41, flowVolumeTenthMl[flowChannel]);
-  display.setCursor(42, 44);
-  display.print("mL");
-  display.setCursor(0, 60);
-  display.print("UP/DN:VOL OK:NEXT/SAVE");
+  drawTitle("FLOW");
+  display.setCursor(3, 18);
+  display.print("5 RPM/PULSE LEVELS");
+  display.setCursor(3, 31);
+  display.print("4 CYCLES / 60 SECONDS");
+  display.setCursor(3, 45);
+  display.print("ENTER VOLUME AFTER TEST");
+  display.setCursor(3, 58);
+  display.print("OK: CHECK / START");
   display.display();
 }
 
-void drawLeakScreen(uint8_t phase) {
+void drawLeakScreen(bool secondReading) {
   display.clearDisplay();
-  drawModeName(3, 0);
-  display.drawFastHLine(0, 17, 128, WHITE);
-  if (phase == 0) {
-    drawFa(NC_P1, 124, 22);
-    display.setCursor(2, 27);
-    display.print("P1 (SET GAUGE): ");
-    drawPressure(40, 27, pressureP1);
-    display.setCursor(2, 45);
-    display.print("bar - MANUAL GAUGE");
-    display.setCursor(2, 59);
-    display.print("UP/DN:SET OK:START");
-  } else if (phase == 1) {
-    display.setCursor(2, 26);
-    display.print("60s PRESSURE HOLD");
-    display.setTextSize(2);
-    display.setCursor(49, 39);
-    display.print((leakRemainingMs + 999) / 1000);
-    display.setTextSize(1);
-    display.setCursor(2, 59);
-    display.print("PUMP OFF / CHECK GAUGE");
-  } else if (phase == 2) {
-    drawFa(NC_P2, 124, 22);
-    display.setCursor(2, 27);
-    display.print("P2: ");
-    drawPressure(40, 27, pressureP2);
-    display.setCursor(2, 45);
-    display.print("bar - MANUAL GAUGE");
-    display.setCursor(2, 59);
-    display.print("UP/DN:SET OK:RESULT");
-  } else {
-    const int drop = max(0, (int)pressureP1 - (int)pressureP2);
-    display.setCursor(2, 22);
-    display.print("DROP: ");
-    drawPressure(43, 22, drop);
-    display.print(" bar");
-    drawFa(NC_DROP, 124, 39);
-    display.setCursor(2, 59);
-    display.print("DROP ONLY / NO LIMIT");
+  drawTitle(secondReading ? "LEAK P2" : "LEAK P1");
+  display.setCursor(3, 18);
+  display.print(secondReading ? "READ GAUGE AFTER HOLD" : "SET REFERENCE GAUGE");
+  display.setTextSize(2);
+  display.setCursor(7, 31);
+  const int16_t value = secondReading ? pressureP2X100 : pressureP1X100;
+  display.print(value / 100);
+  display.print('.');
+  if (abs(value % 100) < 10) display.print('0');
+  display.print(abs(value % 100));
+  display.setTextSize(1);
+  display.setCursor(3, 57);
+  display.print("NEXT/PREV:0.05 BAR OK:CONT");
+  display.display();
+}
+
+void drawLeakResult() {
+  display.clearDisplay();
+  drawTitle("RESULT");
+  const int16_t drop = pressureP1X100 - pressureP2X100;
+  display.setCursor(3, 20);
+  display.print("P1: ");
+  display.print(pressureP1X100 / 100.0f, 2);
+  display.print(" BAR");
+  display.setCursor(3, 34);
+  display.print("P2: ");
+  display.print(pressureP2X100 / 100.0f, 2);
+  display.print(" BAR");
+  display.setCursor(3, 48);
+  display.print("DROP: ");
+  display.print(drop / 100.0f, 2);
+  display.print(" BAR");
+  display.setCursor(3, 60);
+  display.print("OK/BACK: MENU");
+  display.display();
+}
+
+void drawResistanceMeasure(uint8_t channel, uint32_t elapsed, uint16_t valueX10) {
+  display.clearDisplay();
+  drawTitle("R CHECK");
+  display.setCursor(3, 19);
+  display.print("MEASURING INJECTOR ");
+  display.print(channel + 1);
+  display.setTextSize(2);
+  display.setCursor(7, 33);
+  if (valueX10 == 65535U) display.print("OPEN");
+  else {
+    display.print(valueX10 / 10);
+    display.print('.');
+    display.print(valueX10 % 10);
   }
+  display.setTextSize(1);
+  display.setCursor(3, 58);
+  display.print("100ms TEST  ");
+  display.print(min(elapsed, RES_TEST_MS));
+  display.print("ms");
+  display.display();
+}
+
+void drawResistanceResults() {
+  display.clearDisplay();
+  drawTitle("OHMS");
+  for (uint8_t i = 0; i < 4; ++i) {
+    const uint8_t y = 14U + i * 12U;
+    display.setCursor(2, y);
+    display.print("INJ");
+    display.print(i + 1);
+    display.print(": ");
+    if (resistanceStatus[i] == RES_OPEN) display.print("OPEN");
+    else if (resistanceStatus[i] == RES_SHORT) display.print("SHORT");
+    else {
+      display.print(resistanceX10[i] / 10);
+      display.print('.');
+      display.print(resistanceX10[i] % 10);
+      display.print("R ");
+      display.print(resistanceStatus[i] == RES_OK ? "OK" : "BAD");
+    }
+  }
+  display.setCursor(2, 60);
+  display.print("OK:CONTINUE  BACK:CANCEL");
   display.display();
 }
 
 void drawRunScreen() {
   display.clearDisplay();
   drawTitle("RUN");
-  drawFa(FA_C_STEPS, 124, 18);
-  drawNumber(3, 21, currentStage + 1);
-  display.setCursor(22, 21);
-  display.print("/");
+  display.setCursor(3, 18);
+  display.print("STAGE ");
+  display.print(currentStage + 1);
+  display.print('/');
   display.print(activeProgram.stageCount);
-  drawFa(FA_L_REMAIN, 124, 33);
-  drawNumber(3, 36, (runRemainingMs + 999) / 1000);
-  display.setCursor(28, 36);
-  display.print("s");
-  drawFa(FA_L_PUMP, 124, 48);
-  drawNumber(3, 51, activeProgram.stages[currentStage].pumpPct);
-  display.setCursor(20, 51);
-  display.print("%");
-  display.setCursor(0, 60);
+  display.setCursor(3, 33);
+  display.print("REMAIN ");
+  display.print((runRemainingMs + 999UL) / 1000UL);
+  display.print(" SEC");
+  display.setCursor(3, 48);
+  const ProgramStage &s = activeProgram.stages[currentStage];
+  if (s.type == STAGE_PUMP) display.print("PUMP PRIME");
+  else if (s.type == STAGE_WAIT) display.print("PRESSURE HOLD");
+  else {
+    display.print(s.rpm);
+    display.print(" RPM / ");
+    display.print(s.pulseUs);
+    display.print(" us");
+  }
+  display.setCursor(3, 60);
   display.print("BACK: STOP");
   display.display();
 }
 
-void drawPhoneScreen() {
+void drawFlowValues() {
   display.clearDisplay();
-  drawTitle("PHONE");
-  display.setCursor(2, 15);
-  display.print("SMART WIFI MODE");
-  display.setCursor(2, 27);
-  display.print("SSID: INJECTOR-PRO");
-  display.setCursor(2, 38);
-  display.print("IP: 192.168.4.1");
-  display.setCursor(2, 49);
-  display.print("KEY: ");
-  display.print(apPassword);
-  display.setCursor(2, 60);
-  display.print(WiFi.softAPgetStationNum() ? "PHONE CONNECTED  BACK" : "WAIT PHONE... BACK");
+  drawTitle("VOLUME");
+  display.setCursor(3, 18);
+  display.print("INJECTOR ");
+  display.print(flowChannel + 1);
+  display.setTextSize(2);
+  display.setCursor(7, 32);
+  display.print(flowVolumeX10[flowChannel] / 10);
+  display.print('.');
+  display.print(flowVolumeX10[flowChannel] % 10);
+  display.setTextSize(1);
+  display.setCursor(65, 42);
+  display.print("mL");
+  display.setCursor(3, 58);
+  display.print("NEXT/PREV:VALUE OK:NEXT");
   display.display();
 }
 
-void drawLockedScreen() {
+void drawDone() {
   display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(WHITE);
-  drawFaCenter(FA_M_STOPPED, 4);
-  display.drawFastHLine(0, 18, 128, WHITE);
-  display.setCursor(2, 25);
-  display.print("PIN / E-STOP / R CHECK");
-  display.setCursor(2, 37);
-  display.print("NOT CONFIRMED");
-  display.setCursor(2, 49);
-  display.print("POWER OUTPUTS DISABLED");
-  display.setCursor(2, 60);
-  display.print("BACK: RETURN");
+  drawTitle("DONE");
+  display.setCursor(6, 27);
+  display.print("OPERATION COMPLETE");
+  display.setCursor(6, 51);
+  display.print("OK/BACK: MENU");
+  display.display();
+}
+
+void drawLocked() {
+  display.clearDisplay();
+  drawTitle("LOCKED");
+  display.setCursor(3, 19);
+  display.print(faultText.substring(0, 20));
+  display.setCursor(3, 34);
+  display.print("12V POWER OUTPUTS OFF");
+  display.setCursor(3, 49);
+  display.print("SAFETY CHECK REQUIRED");
+  display.setCursor(3, 61);
+  display.print("BACK: MENU");
   display.display();
 }
 
@@ -1101,217 +863,259 @@ void showCurrentScreen() {
   switch (screen) {
     case SCREEN_HOME: drawHome(); break;
     case SCREEN_MENU: drawMenu(); break;
-    case SCREEN_MODE: drawModeScreen(); break;
-    case SCREEN_NORMAL_STEPS: drawNormalSteps(); break;
-    case SCREEN_MANUAL: drawManual(); break;
-    case SCREEN_FLOW_VALUES: drawFlowValues(); break;
-    case SCREEN_LEAK_P1: drawLeakScreen(0); break;
-    case SCREEN_LEAK_WAIT: drawLeakScreen(1); break;
-    case SCREEN_LEAK_P2: drawLeakScreen(2); break;
-    case SCREEN_LEAK_RESULT: drawLeakScreen(3); break;
+    case SCREEN_NORMAL: drawNormalScreen(); break;
+    case SCREEN_MANUAL: drawManualScreen(); break;
+    case SCREEN_FLOW: drawFlowScreen(); break;
+    case SCREEN_LEAK_P1: drawLeakScreen(false); break;
+    case SCREEN_LEAK_P2: drawLeakScreen(true); break;
+    case SCREEN_LEAK_RESULT: drawLeakResult(); break;
+    case SCREEN_RES_MEASURE: break; // Updated directly during sampling.
+    case SCREEN_RES_RESULT: drawResistanceResults(); break;
     case SCREEN_RUN: drawRunScreen(); break;
-    case SCREEN_PHONE: drawPhoneScreen(); break;
-    case SCREEN_LOCKED: drawLockedScreen(); break;
+    case SCREEN_FLOW_VALUES: drawFlowValues(); break;
+    case SCREEN_DONE: drawDone(); break;
+    case SCREEN_LOCKED: drawLocked(); break;
   }
 }
 
-void setPhoneRunScreen() {
-  screen = SCREEN_RUN;
-  showCurrentScreen();
+// ------------------------ RESISTANCE CHECK SEQUENCE ------------------------
+bool runResistanceCheck(uint8_t mode) {
+  if (!resistanceTestReady()) {
+    faultText = "RESISTANCE_CHECK_LOCKED";
+    screen = SCREEN_LOCKED;
+    return false;
+  }
+
+  pendingMode = mode;
+  stopAllOutputs();
+  digitalWrite(PIN_RAIL, LOW); // Relay OFF selects NC sense path, never +12V.
+  for (uint8_t i = 0; i < 4; ++i) {
+    pinMode(INJ_PINS[i], OUTPUT);
+    digitalWrite(INJ_PINS[i], LOW);
+    resistanceX10[i] = 0;
+    resistanceStatus[i] = RES_OPEN;
+  }
+
+  screen = SCREEN_RES_MEASURE;
+  healthyInjectorMask = 0;
+
+  for (uint8_t channel = 0; channel < 4; ++channel) {
+    // Exactly one low-side MOSFET is turned on for this 100ms measurement.
+    digitalWrite(PIN_RAIL, LOW);
+    for (uint8_t i = 0; i < 4; ++i) digitalWrite(INJ_PINS[i], LOW);
+
+    const uint32_t started = millis();
+    uint32_t lastSampleAt = 0;
+    uint8_t sampleCount = 0;
+    uint32_t sampleSum = 0;
+    while ((uint32_t)(millis() - started) < RES_TEST_MS) {
+      const uint32_t now = millis();
+      if (!lastSampleAt || (uint32_t)(now - lastSampleAt) >= RES_SAMPLE_INTERVAL_MS) {
+        sampleSum += readResistanceMv();
+        if (sampleCount < 20U) ++sampleCount;
+        lastSampleAt = now;
+      }
+      uint16_t liveX10 = sampleCount ? resistanceFromMv(sampleSum / sampleCount) : 0;
+      drawResistanceMeasure(channel, now - started, liveX10);
+      delay(1);
+    }
+
+    digitalWrite(INJ_PINS[channel], LOW);
+    if (!sampleCount) {
+      resistanceX10[channel] = 65535U;
+      resistanceStatus[channel] = RES_OPEN;
+    } else {
+      resistanceX10[channel] = resistanceFromMv(sampleSum / sampleCount);
+      resistanceStatus[channel] = classifyResistance(resistanceX10[channel]);
+    }
+
+    if (resistanceStatus[channel] == RES_OK)
+      healthyInjectorMask |= (uint8_t)(1U << channel);
+  }
+
+  // End every resistance test with relay OFF and all injector gates LOW.
+  stopAllOutputs();
+  resistanceMeasuredThisBoot = true;
+  saveResistanceResults();
+  screen = SCREEN_RES_RESULT;
+  return true;
 }
 
-void requestLocalStart(uint8_t mode) {
-  if (mode == 3) {
-    // No electronic pressure transducer is installed. The leak workflow is
-    // gauge-assisted: capture P1, wait with all outputs OFF, then capture P2.
-    pressureP1 = 500;
-    pressureP2 = 500;
-    leakWaitStarted = 0;
-    leakRemainingMs = 60000;
-    screen = SCREEN_LEAK_P1;
-    return;
+// ------------------------ LOCAL START FLOW ------------------------
+bool startSelectedProgram(uint8_t mode) {
+  if (!resistanceMeasuredThisBoot) {
+    faultText = "RESISTANCE_CHECK_REQUIRED";
+    screen = SCREEN_LOCKED;
+    return false;
+  }
+  if (mode != 3 && healthyInjectorMask == 0) {
+    faultText = "NO_HEALTHY_INJECTOR";
+    screen = SCREEN_LOCKED;
+    return false;
   }
 
   ProgramData p = {};
   bool flowMode = false;
-  if (mode == 0) {
-    if (!loadProgramSlot(0, p)) p = makeNormalProgram();
-  } else if (mode == 1) {
-    p.schemaVersion = PROGRAM_SCHEMA_VERSION;
-    p.programVersion = 1;
-    p.stageCount = 1;
-    p.stages[0] = {
-      STAGE_INJECT, manualCfg.mask, manualCfg.pumpPct, 0,
-      manualCfg.rpm, manualCfg.pulseUs,
-      (uint32_t)manualCfg.durationSec * 1000UL, 0
-    };
-  } else if (mode == 2) {
-    p = makeFlowProgram();
-    flowMode = true;
-  } else {
-    faultText = "UNKNOWN_LOCAL_MODE";
+  if (mode == 0) p = makeNormalProgram();
+  else if (mode == 1) p = makeManualProgram();
+  else if (mode == 2) { p = makeFlowProgram(); flowMode = true; }
+  else if (mode == 3) p = makeLeakProgram();
+  else {
+    faultText = "UNKNOWN_MODE";
     screen = SCREEN_LOCKED;
-    return;
+    return false;
   }
 
-  if (!startProgram(p, false, flowMode)) {
+  if (!startProgram(p, flowMode)) {
     screen = SCREEN_LOCKED;
-  } else {
-    screen = SCREEN_RUN;
+    return false;
   }
+  return true;
 }
 
-void onModeAction() {
-  if (selectedAction == 0) {
-    requestLocalStart(selectedMode);
-  } else if (selectedAction == 1) {
-    if (selectedMode == 0) {
-      selectedStep = 0;
-      screen = SCREEN_NORMAL_STEPS;
-    } else if (selectedMode == 1) {
-      manualField = 0;
-      screen = SCREEN_MANUAL;
-    } else if (selectedMode == 2) {
-      flowChannel = 0;
-      screen = SCREEN_FLOW_VALUES;
-    } else {
-      screen = SCREEN_LEAK_P1;
-    }
-  } else {
-    screen = SCREEN_MENU;
-  }
-}
-
-void enterPhoneMode() {
-  if (runState == RUNNING) return;
-  stopAllOutputs();
-  runState = RUN_IDLE;
-  smartRun = false;
-  lastHeartbeatAt = 0;
-  phoneModeActive = true;
-  faultText = "PHONE_MODE_READY";
-  screen = SCREEN_PHONE;
-  uiMessage = "SMART WIFI READY";
-}
-
-void exitPhoneMode() {
-  if (smartRun || runState == RUNNING) {
-    stopAllOutputs();
-    runState = RUN_IDLE;
-    smartRun = false;
-  }
-  phoneModeActive = false;
-  lastHeartbeatAt = 0;
-  faultText = "NONE";
-  screen = SCREEN_HOME;
-}
-
+// ------------------------ UI INPUT ------------------------
 void handleUiInput() {
   nextButton.update();
   prevButton.update();
   okButton.update();
   backButton.update();
 
-  // Holding OK for 10 seconds while idle is the only way to enable phone control.
-  // It is evaluated before short-click handling, so it cannot trigger a second action.
-  const bool mayEnterPhoneMode =
-      screen == SCREEN_HOME || screen == SCREEN_MENU || screen == SCREEN_MODE;
-  if (mayEnterPhoneMode && runState != RUNNING && okButton.heldFor(10000)) {
-    okButton.consumeHold();
-    enterPhoneMode();
-    showCurrentScreen();
-    return;
-  }
-
   const bool next = nextButton.takeClick();
   const bool prev = prevButton.takeClick();
   const bool ok = okButton.takeClick();
   const bool back = backButton.takeClick();
 
-  if (screen == SCREEN_HOME) {
-    if (ok) screen = SCREEN_MENU;
-  } else if (screen == SCREEN_MENU) {
-    if (next) selectedMode = (selectedMode + 1) % 4;
-    if (prev) selectedMode = (selectedMode + 3) % 4;
-    if (ok) { selectedAction = 0; screen = SCREEN_MODE; }
-    if (back) screen = SCREEN_HOME;
-  } else if (screen == SCREEN_MODE) {
-    if (next) selectedAction = (selectedAction + 1) % 3;
-    if (prev) selectedAction = (selectedAction + 2) % 3;
-    if (ok) onModeAction();
-    if (back) screen = SCREEN_MENU;
-  } else if (screen == SCREEN_NORMAL_STEPS) {
-    if (next) selectedStep = (selectedStep + 1) % 12;
-    if (prev) selectedStep = (selectedStep + 11) % 12;
-    if (ok) requestLocalStart(0);
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_MANUAL) {
-    if (next || prev) {
-      const int direction = next ? 1 : -1;
-      if (manualField == 0)
-        manualCfg.rpm = constrain((int)manualCfg.rpm + direction * 50, 300, 6500);
-      else if (manualField == 1)
-        manualCfg.pulseUs = constrain((int)manualCfg.pulseUs + direction * 100, 500, 20000);
-      else if (manualField == 2)
-        manualCfg.durationSec = constrain((int)manualCfg.durationSec + direction * 10, 10, 900);
-      else
-        manualCfg.pumpPct = constrain((int)manualCfg.pumpPct + direction, 0, 100);
-    }
-    if (ok) {
-      if (manualField < 3) ++manualField;
-      else { manualField = 0; requestLocalStart(1); }
-    }
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_FLOW_VALUES) {
-    if (next) flowVolumeTenthMl[flowChannel] = min((uint16_t)9999, (uint16_t)(flowVolumeTenthMl[flowChannel] + 1));
-    if (prev && flowVolumeTenthMl[flowChannel] > 0) --flowVolumeTenthMl[flowChannel];
-    if (ok) {
-      if (flowChannel < 3) ++flowChannel;
-      else {
-        runState = RUN_FINISHED;
-        screen = SCREEN_MODE;
-        uiMessage = "FLOW VALUES SAVED";
+  switch (screen) {
+    case SCREEN_HOME:
+      if (ok) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_MENU:
+      if (next) selectedMode = (selectedMode + 1U) % 4U;
+      if (prev) selectedMode = (selectedMode + 3U) % 4U;
+      if (ok) {
+        if (selectedMode == 0) screen = SCREEN_NORMAL;
+        else if (selectedMode == 1) { manualField = 0; screen = SCREEN_MANUAL; }
+        else if (selectedMode == 2) screen = SCREEN_FLOW;
+        else { pressureP1X100 = 500; screen = SCREEN_LEAK_P1; }
       }
-    }
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_LEAK_P1) {
-    if (next) pressureP1 = min((int16_t)1000, (int16_t)(pressureP1 + 5));
-    if (prev) pressureP1 = max((int16_t)0, (int16_t)(pressureP1 - 5));
-    if (ok) {
-      leakWaitStarted = millis();
-      leakRemainingMs = 60000;
-      screen = SCREEN_LEAK_WAIT;
-    }
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_LEAK_WAIT) {
-    const uint32_t elapsed = millis() - leakWaitStarted;
-    leakRemainingMs = elapsed >= 60000 ? 0 : 60000 - elapsed;
-    if (elapsed >= 60000) screen = SCREEN_LEAK_P2;
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_LEAK_P2) {
-    if (next) pressureP2 = min((int16_t)1000, (int16_t)(pressureP2 + 5));
-    if (prev) pressureP2 = max((int16_t)0, (int16_t)(pressureP2 - 5));
-    if (ok) screen = SCREEN_LEAK_RESULT;
-    if (back) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_LEAK_RESULT) {
-    if (ok || back || next || prev) screen = SCREEN_MODE;
-  } else if (screen == SCREEN_PHONE) {
-    if (back) exitPhoneMode();
-  } else if (screen == SCREEN_RUN) {
-    if (back) {
-      stopAllOutputs();
-      runState = RUN_IDLE;
-      smartRun = false;
-      if (phoneModeActive) screen = SCREEN_PHONE;
-      else screen = SCREEN_MODE;
-    }
-  } else if (screen == SCREEN_LOCKED) {
-    if (back || ok) screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
+      if (back) screen = SCREEN_HOME;
+      break;
+
+    case SCREEN_NORMAL:
+      if (ok) runResistanceCheck(0);
+      if (back) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_MANUAL:
+      if (next || prev) {
+        const int direction = next ? 1 : -1;
+        if (manualField == 0)
+          manualCfg.rpm = constrain((int)manualCfg.rpm + direction * 50, 300, 6500);
+        else if (manualField == 1)
+          manualCfg.pulseUs = constrain((int)manualCfg.pulseUs + direction * 100, 500, 20000);
+        else if (manualField == 2)
+          manualCfg.durationSec = constrain((int)manualCfg.durationSec + direction * 10, 10, 900);
+        else
+          manualCfg.pumpPct = constrain((int)manualCfg.pumpPct + direction, 0, 100);
+      }
+      if (ok) {
+        if (manualField < 3) ++manualField;
+        else {
+          manualField = 0;
+          runResistanceCheck(1);
+        }
+      }
+      if (back) {
+        if (manualField > 0) --manualField;
+        else screen = SCREEN_MENU;
+      }
+      break;
+
+    case SCREEN_FLOW:
+      if (ok) runResistanceCheck(2);
+      if (back) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_LEAK_P1:
+      if (next) pressureP1X100 = min((int16_t)1000, (int16_t)(pressureP1X100 + 5));
+      if (prev) pressureP1X100 = max((int16_t)0, (int16_t)(pressureP1X100 - 5));
+      if (ok) runResistanceCheck(3);
+      if (back) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_RES_MEASURE:
+      break;
+
+    case SCREEN_RES_RESULT:
+      if (back) screen = SCREEN_MENU;
+      else if (ok) startSelectedProgram(pendingMode);
+      break;
+
+    case SCREEN_RUN:
+      if (back) {
+        stopAllOutputs();
+        runState = RUN_IDLE;
+        screen = SCREEN_MENU;
+      }
+      break;
+
+    case SCREEN_FLOW_VALUES:
+      if (next) flowVolumeX10[flowChannel] =
+        min((uint16_t)9999, (uint16_t)(flowVolumeX10[flowChannel] + 1U));
+      if (prev && flowVolumeX10[flowChannel] > 0) --flowVolumeX10[flowChannel];
+      if (ok) {
+        if (flowChannel < 3) ++flowChannel;
+        else screen = SCREEN_DONE;
+      }
+      if (back) {
+        if (flowChannel > 0) --flowChannel;
+        else screen = SCREEN_MENU;
+      }
+      break;
+
+    case SCREEN_LEAK_P2:
+      if (next) pressureP2X100 = min((int16_t)1000, (int16_t)(pressureP2X100 + 5));
+      if (prev) pressureP2X100 = max((int16_t)0, (int16_t)(pressureP2X100 - 5));
+      if (ok) screen = SCREEN_LEAK_RESULT;
+      if (back) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_LEAK_RESULT:
+    case SCREEN_DONE:
+      if (ok || back) screen = SCREEN_MENU;
+      break;
+
+    case SCREEN_LOCKED:
+      if (ok || back) screen = SCREEN_MENU;
+      break;
+
+    default:
+      screen = SCREEN_MENU;
+      break;
   }
 }
 
 // ------------------------ SETUP / LOOP ------------------------
+void loadManualSettings() {
+  if (!settingsPrefs.begin("injmanual", true)) return;
+  if (settingsPrefs.getBytesLength("manual") == sizeof(manualCfg))
+    settingsPrefs.getBytes("manual", &manualCfg, sizeof(manualCfg));
+  settingsPrefs.end();
+  manualCfg.rpm = constrain(manualCfg.rpm, (uint16_t)300, (uint16_t)6500);
+  manualCfg.pulseUs = constrain(manualCfg.pulseUs, (uint16_t)500, (uint16_t)20000);
+  manualCfg.durationSec = constrain(manualCfg.durationSec, (uint16_t)10, (uint16_t)900);
+  manualCfg.pumpPct = constrain(manualCfg.pumpPct, (uint8_t)0, (uint8_t)100);
+}
+
+void saveManualSettings() {
+  if (!settingsPrefs.begin("injmanual", false)) return;
+  settingsPrefs.putBytes("manual", &manualCfg, sizeof(manualCfg));
+  settingsPrefs.end();
+}
+
 void setup() {
+  // Power outputs are made safe before any peripheral is initialized.
   for (uint8_t i = 0; i < 4; ++i) {
     pinMode(INJ_PINS[i], OUTPUT);
     digitalWrite(INJ_PINS[i], LOW);
@@ -1320,6 +1124,9 @@ void setup() {
   pinMode(PIN_RAIL, OUTPUT);
   digitalWrite(PIN_PUMP, LOW);
   digitalWrite(PIN_RAIL, LOW);
+
+  pinMode(PIN_RES, INPUT);
+  analogSetPinAttenuation(PIN_RES, ADC_6db);
 
   nextButton.begin();
   prevButton.begin();
@@ -1334,60 +1141,45 @@ void setup() {
   display.clearDisplay();
   display.display();
 
-  if (outputsReady()) {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    pumpAttached = ledcAttach(PIN_PUMP, PUMP_PWM_HZ, PUMP_PWM_BITS);
-#else
-    ledcSetup(0, PUMP_PWM_HZ, PUMP_PWM_BITS);
-    ledcAttachPin(PIN_PUMP, 0);
-    pumpAttached = true;
-#endif
-  }
+  loadManualSettings();
+  loadLastResistanceResults();
+
+  pumpAttached = ledcAttach(PIN_PUMP, PUMP_PWM_HZ, PUMP_PWM_BITS);
+  pumpOffRaw();
 
   esp_timer_create_args_t timerArgs = {};
   timerArgs.callback = &injectorTimerCallback;
-  timerArgs.name = "inj";
-  esp_timer_create(&timerArgs, &injTimer);
+  timerArgs.name = "inj_pulse";
+  if (esp_timer_create(&timerArgs, &injectorTimer) != ESP_OK) {
+    injectorTimer = nullptr;
+    faultText = "INJECTOR_TIMER_INIT";
+  }
 
-  setupNetwork();
+  screen = SCREEN_HOME;
   showCurrentScreen();
 }
 
 void loop() {
-  server.handleClient();
-  if (stopUiPending) {
-    screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
-    stopUiPending = false;
-  }
   handleUiInput();
   tickEngine();
 
-  if (screen == SCREEN_RUN && runState == RUNNING) {
-    // Redraw only when displayed values change, not with animation.
-    static uint32_t lastDraw = 0;
-    if (millis() - lastDraw >= 200) {
-      lastDraw = millis();
-      showCurrentScreen();
-    }
-  } else {
-    static uint32_t lastIdleDraw = 0;
-    if (millis() - lastIdleDraw >= 150) {
-      lastIdleDraw = millis();
-      showCurrentScreen();
-    }
+  if (runState == RUN_WAIT_VOLUME && screen == SCREEN_RUN) {
+    runState = RUN_IDLE;
+    flowChannel = 0;
+    screen = SCREEN_FLOW_VALUES;
+  } else if (runState == RUN_FINISHED && screen == SCREEN_RUN) {
+    runState = RUN_IDLE;
+    screen = (pendingMode == 3) ? SCREEN_LEAK_P2 : SCREEN_DONE;
+    saveManualSettings();
+  } else if (runState == RUN_FAULT && screen != SCREEN_LOCKED) {
+    stopAllOutputs();
+    screen = SCREEN_LOCKED;
   }
 
-  if (runState == RUN_WAIT_VOLUME && screen == SCREEN_RUN) {
-    if (phoneModeActive) {
-      screen = SCREEN_PHONE;
-    } else {
-      flowChannel = 0;
-      screen = SCREEN_FLOW_VALUES;
-    }
-  } else if (runState == RUN_FINISHED && screen == SCREEN_RUN) {
-    screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
-    uiMessage = "DONE";
+  static uint32_t lastDraw = 0;
+  if ((uint32_t)(millis() - lastDraw) >= 120U) {
+    lastDraw = millis();
+    showCurrentScreen();
   }
-  if (runState == RUN_FAULT && screen != SCREEN_LOCKED) screen = SCREEN_LOCKED;
   delay(2);
 }
