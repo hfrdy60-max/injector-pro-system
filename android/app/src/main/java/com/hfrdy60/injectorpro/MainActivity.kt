@@ -234,6 +234,7 @@ private fun InjectorRoot() {
     var selectedMode by remember { mutableStateOf(Mode.NORMAL) }
     var message by remember { mutableStateOf("دستگاه هنوز متصل نشده است.") }
     var connected by remember { mutableStateOf(false) }
+    var phoneModeEnabled by remember { mutableStateOf(false) }
     var healthText by remember { mutableStateOf("برای بررسی، گوشی را به Wi-Fi دستگاه متصل کن.") }
     var deviceIp by remember { mutableStateOf("192.168.4.1") }
 
@@ -245,22 +246,19 @@ private fun InjectorRoot() {
     var manualPulse by remember { mutableStateOf("3000") }
     var manualSeconds by remember { mutableStateOf("60") }
     var manualPump by remember { mutableStateOf("50") }
-    var flowRpm by remember { mutableStateOf("4000") }
-    var flowPulse by remember { mutableStateOf("5000") }
-    var flowSeconds by remember { mutableStateOf("15") }
     val flowVolumes = remember { mutableStateListOf("0.0", "0.0", "0.0", "0.0") }
-    var leakP1 by remember { mutableStateOf("3.00") }
-    var leakP2 by remember { mutableStateOf("3.00") }
+    var leakP1 by remember { mutableStateOf("5.00") }
+    var leakP2 by remember { mutableStateOf("5.00") }
     var leakTimer by remember { mutableStateOf(false) }
     var leakCompleted by remember { mutableStateOf(false) }
-    var leakRemaining by remember { mutableIntStateOf(10) }
+    var leakRemaining by remember { mutableIntStateOf(60) }
 
     LaunchedEffect(leakTimer) {
         if (leakTimer) {
-            leakRemaining = 10
-            repeat(10) {
+            leakRemaining = 60
+            repeat(60) {
                 delay(1000)
-                leakRemaining = 9 - it
+                leakRemaining = 59 - it
             }
             leakTimer = false
             leakCompleted = true
@@ -299,9 +297,6 @@ private fun InjectorRoot() {
                     manualPulse = manualPulse, onManualPulse = { manualPulse = it },
                     manualSeconds = manualSeconds, onManualSeconds = { manualSeconds = it },
                     manualPump = manualPump, onManualPump = { manualPump = it },
-                    flowRpm = flowRpm, onFlowRpm = { flowRpm = it },
-                    flowPulse = flowPulse, onFlowPulse = { flowPulse = it },
-                    flowSeconds = flowSeconds, onFlowSeconds = { flowSeconds = it },
                     flowVolumes = flowVolumes,
                     leakP1 = leakP1, onLeakP1 = { leakP1 = it; leakCompleted = false },
                     leakP2 = leakP2, onLeakP2 = { leakP2 = it },
@@ -309,15 +304,16 @@ private fun InjectorRoot() {
                     leakCompleted = leakCompleted,
                     leakRemaining = leakRemaining,
                     onStartLeakTimer = {
-                        if (!connected) {
-                            message = "ابتدا دستگاه را متصل کن."
+                        if (!connected || !phoneModeEnabled) {
+                            message = "ابتدا OK را ۱۰ ثانیه روی دستگاه نگه دار و سپس اتصال را دوباره بررسی کن."
                         } else {
-                            api.stop { ok, response ->
-                                message = if (ok) "خروجی‌ها متوقف شدند. قرائت اول را ثبت کن." else response
-                                api.startHeartbeat()
+                            api.startMode(Mode.LEAK, emptyMap()) { ok, response ->
                                 if (ok) {
                                     leakCompleted = false
                                     leakTimer = true
+                                    message = "بازه نگهداری ۶۰ ثانیه‌ای روی دستگاه شروع شد؛ همه خروجی‌ها خاموش هستند."
+                                } else {
+                                    message = "شروع تست نشتی ناموفق بود: " + response
                                 }
                             }
                         }
@@ -325,6 +321,8 @@ private fun InjectorRoot() {
                     onStart = { mode, params ->
                         if (!connected) {
                             message = "ابتدا از زبانه دستگاه به INJECTOR-PRO وصل شو."
+                        } else if (!phoneModeEnabled) {
+                            message = "ابتدا روی دستگاه OK را ۱۰ ثانیه نگه دار و سپس اتصال را دوباره بررسی کن."
                         } else if (mode == Mode.NORMAL) {
                             api.uploadNormal(normalStages) { ok, response ->
                                 if (ok) api.startMode(mode, params) { startOk, startResponse ->
@@ -359,6 +357,7 @@ private fun InjectorRoot() {
                     },
                     onUpload = {
                         if (!connected) message = "ابتدا دستگاه را متصل کن."
+                        else if (!phoneModeEnabled) message = "ابتدا Phone Mode را با نگه‌داشتن OK به مدت ۱۰ ثانیه فعال کن."
                         else api.uploadNormal(normalStages) { ok, response ->
                             message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
                                       else "ارسال ناموفق بود: " + response
@@ -368,6 +367,7 @@ private fun InjectorRoot() {
                 )
                 else -> DeviceScreen(
                     connected = connected,
+                    phoneModeEnabled = phoneModeEnabled,
                     ip = deviceIp,
                     onIp = { deviceIp = it },
                     status = healthText,
@@ -377,14 +377,24 @@ private fun InjectorRoot() {
                         api.baseUrl = "http://" + deviceIp.trim()
                         api.get("/api/health") { ok, response ->
                             connected = ok
+                            val smartEnabled = if (ok) {
+                                try { JSONObject(response).optBoolean("phone_mode", false) }
+                                catch (_: Exception) { false }
+                            } else false
+                            phoneModeEnabled = smartEnabled
                             healthText = response
-                            message = if (ok) "دستگاه شناسایی شد." else response
-                            if (ok) api.startHeartbeat()
+                            message = when {
+                                !ok -> response
+                                smartEnabled -> "دستگاه شناسایی شد؛ Phone Mode فعال است."
+                                else -> "دستگاه شناسایی شد؛ OK را ۱۰ ثانیه روی دستگاه نگه دار و دوباره بررسی اتصال را بزن."
+                            }
+                            if (smartEnabled) api.startHeartbeat() else api.stopHeartbeat()
                         }
                     },
                     onDisconnect = {
                         api.stopHeartbeat()
                         connected = false
+                        phoneModeEnabled = false
                         message = "Heartbeat متوقف شد. در حالت Smart خروجی باید پس از timeout خاموش شود."
                     },
                     onStop = {
@@ -434,9 +444,6 @@ private fun ModeScreen(
     manualPulse: String, onManualPulse: (String) -> Unit,
     manualSeconds: String, onManualSeconds: (String) -> Unit,
     manualPump: String, onManualPump: (String) -> Unit,
-    flowRpm: String, onFlowRpm: (String) -> Unit,
-    flowPulse: String, onFlowPulse: (String) -> Unit,
-    flowSeconds: String, onFlowSeconds: (String) -> Unit,
     flowVolumes: MutableList<String>,
     leakP1: String, onLeakP1: (String) -> Unit,
     leakP2: String, onLeakP2: (String) -> Unit,
@@ -482,18 +489,12 @@ private fun ModeScreen(
                 }, modifier = Modifier.fillMaxWidth()) { Text("شروع حالت دستی") }
             }
             Mode.FLOW -> {
-                NumberInput("RPM", flowRpm, onFlowRpm)
-                NumberInput("عرض پالس (µs)", flowPulse, onFlowPulse)
-                NumberInput("مدت (ثانیه)", flowSeconds, onFlowSeconds)
+                Text("پروفایل مرجع نسخه ۵:")
+                Text("۲۰۰۰/۳۰۰۰، ۳۰۰۰/۵۰۰۰، ۴۰۰۰/۷۰۰۰، ۵۰۰۰/۹۰۰۰ و ۶۰۰۰/۱۰۰۰۰ (RPM/µs)")
+                Text("هر پله ۳ ثانیه؛ چرخه ۱۵ ثانیه‌ای چهار بار تکرار می‌شود. زمان کل: ۶۰ ثانیه.")
                 Button(onClick = {
-                    onStart(mode, mapOf(
-                        "rpm" to flowRpm,
-                        "pulse_us" to flowPulse,
-                        "duration_sec" to flowSeconds,
-                        "pump_pwm" to "50",
-                        "mask" to "15"
-                    ))
-                }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی") }
+                    onStart(mode, emptyMap())
+                }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی ۶۰ ثانیه‌ای") }
                 Text("پس از پایان آزمون، حجم جمع‌شده هر انژکتور را بر حسب mL وارد کن.")
                 flowVolumes.forEachIndexed { index, value ->
                     NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value, { flowVolumes[index] = it })
@@ -519,12 +520,12 @@ private fun ModeScreen(
                 Text("این نسخه فلومتر ندارد؛ نتیجه فقط بر اساس حجم‌هایی است که اپراتور وارد می‌کند.")
             }
             Mode.LEAK -> {
-                Text("ابتدا فشار را با گیج مکانیکی به‌صورت ایمن برقرار کن. این آزمون به سنسور فشار متصل نیست.")
+                Text("فشار را با گیج مکانیکی و به‌صورت ایمن برقرار کن. سنسور فشار نداریم؛ پمپ و انژکتورها در بازه نگهداری خاموش هستند.")
                 NumberInput("قرائت اول گیج (bar)", leakP1, onLeakP1)
                 Button(onClick = onStartLeakTimer, enabled = !leakTimer, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (leakTimer) "در حال انتظار..." else "ثبت قرائت اول و شروع ۱۰ ثانیه")
+                    Text(if (leakTimer) "در حال انتظار..." else "ثبت قرائت اول و شروع ۶۰ ثانیه")
                 }
-                if (leakTimer) Text("زمان باقی‌مانده: " + leakRemaining + " ثانیه")
+                if (leakTimer) Text("زمان باقی‌مانده: " + leakRemaining + " ثانیه؛ خروجی‌ها خاموش هستند.")
                 NumberInput("قرائت دوم گیج (bar)", leakP2, onLeakP2)
                 val p1 = leakP1.toDoubleOrNull()
                 val p2 = leakP2.toDoubleOrNull()
@@ -539,7 +540,7 @@ private fun ModeScreen(
                                 put("p1_bar", p1)
                                 put("p2_bar", p2)
                                 put("drop_bar", drop)
-                                put("hold_seconds", 10)
+                                put("hold_seconds", 60)
                                 put("saved_at_epoch_ms", System.currentTimeMillis())
                             }
                             context.getSharedPreferences("injector_pro", 0)
@@ -549,7 +550,7 @@ private fun ModeScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("ذخیره گزارش نشتی روی گوشی") }
                     if (!leakCompleted) {
-                        Text("ابتدا باید تایمر ۱۰ ثانیه‌ای کامل شود.")
+                        Text("ابتدا باید تایمر ۶۰ ثانیه‌ای دستگاه کامل شود.")
                     }
                 }
             }
@@ -648,6 +649,7 @@ private fun ProgramEditor(
 @Composable
 private fun DeviceScreen(
     connected: Boolean,
+    phoneModeEnabled: Boolean,
     ip: String,
     onIp: (String) -> Unit,
     status: String,
@@ -661,10 +663,11 @@ private fun DeviceScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("۱. از تنظیمات Wi-Fi گوشی به شبکه INJECTOR-PRO وصل شو.")
-        Text("۲. رمز شبکه روی OLED دستگاه نمایش داده می‌شود.")
+        Text("۲. روی دستگاه کلید OK را ۱۰ ثانیه نگه دار تا Phone Mode فعال شود.")
+        Text("۳. رمز روی OLED نمایش داده می‌شود؛ سپس «بررسی اتصال» را بزن.")
         NumberInput("IP دستگاه", ip, onIp)
         Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) { Text("بررسی اتصال") }
-        Text(if (connected) "وضعیت: متصل" else "وضعیت: قطع")
+        Text(if (!connected) "وضعیت شبکه: قطع" else if (phoneModeEnabled) "وضعیت: متصل و Phone Mode فعال" else "وضعیت: Wi-Fi متصل؛ Phone Mode هنوز فعال نیست")
         Card(Modifier.fillMaxWidth()) {
             Text(status, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
         }
