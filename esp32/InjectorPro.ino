@@ -22,6 +22,7 @@
 #include <Adafruit_SSD1306.h>
 #include <esp_timer.h>
 #include <math.h>
+#include "InjectorProTypes.h"
 
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
 #error "This firmware requires Arduino-ESP32 Core 3.x."
@@ -169,7 +170,7 @@ struct ManualSettings {
 } manualCfg;
 
 // ------------------------ PROGRAM ENGINE ------------------------
-static constexpr uint8_t MAX_STAGES = 22;
+static constexpr uint8_t MAX_STAGES = INJPRO_PROGRAM_MAX_STAGES;
 static constexpr uint8_t STAGE_PUMP = 1;
 static constexpr uint8_t STAGE_INJECT = 2;
 static constexpr uint8_t STAGE_WAIT = 3;
@@ -191,22 +192,6 @@ static constexpr uint32_t FLOW_STEP_MS = 3000;
 static constexpr uint8_t FLOW_CYCLES = 4;
 static constexpr uint32_t LEAK_PUMP_ON_MS = 10000;
 static constexpr uint32_t LEAK_HOLD_MS = 60000;
-
-struct ProgramStage {
-  uint8_t type;
-  uint8_t mask;
-  uint8_t pumpPct;
-  uint8_t reserved;
-  uint16_t rpm;
-  uint16_t pulseUs;
-  uint32_t durationMs;
-  uint32_t pulseCount;
-};
-
-struct ProgramData {
-  uint8_t stageCount;
-  ProgramStage stages[MAX_STAGES];
-};
 
 enum RunState : uint8_t { RUN_IDLE, RUNNING, RUN_WAIT_VOLUME, RUN_FINISHED, RUN_FAULT };
 RunState runState = RUN_IDLE;
