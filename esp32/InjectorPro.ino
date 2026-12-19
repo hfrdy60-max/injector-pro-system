@@ -645,6 +645,8 @@ ProgramData makeManualProgram() {
   return p;
 }
 
+void setPhoneRunScreen();
+
 void handleStartRequest() {
   if (!phoneModeActive || WiFi.softAPgetStationNum() == 0 ||
       lastHeartbeatAt == 0 || millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
@@ -680,8 +682,7 @@ void handleStartRequest() {
     sendJson(code, "{\"ok\":false,\"error\":\"" + faultText + "\"}");
     return;
   }
-  screen = SCREEN_RUN;
-  showCurrentScreen();
+  setPhoneRunScreen();
   sendJson(200, "{\"ok\":true,\"state\":\"RUNNING\"}");
 }
 
@@ -725,7 +726,7 @@ int16_t pressureP1 = 500;
 int16_t pressureP2 = 500;
 int16_t pressureLimit = 30; // 0.30 bar: legacy reference only; confirm actual limit before use.
 uint32_t leakWaitStarted = 0;
-uint32_t leakRemainingMs = 10000;
+uint32_t leakRemainingMs = 60000;
 String uiMessage = "READY";
 
 // Four physical keys, active-low with INPUT_PULLUP. Short presses are
@@ -1058,6 +1059,11 @@ void showCurrentScreen() {
     case SCREEN_PHONE: drawPhoneScreen(); break;
     case SCREEN_LOCKED: drawLockedScreen(); break;
   }
+}
+
+void setPhoneRunScreen() {
+  screen = SCREEN_RUN;
+  showCurrentScreen();
 }
 
 void requestLocalStart(uint8_t mode) {
