@@ -452,7 +452,7 @@ void tickEngine() {
     stopAllOutputs();
     ++currentStage;
     if (currentStage >= activeProgram.stageCount) {
-      runState = RUN_WAIT_VOLUME;
+      runState = expectsFlowReadings ? RUN_WAIT_VOLUME : RUN_FINISHED;
       return;
     }
     beginCurrentStage();
