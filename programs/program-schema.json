@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "program_id", "version", "name", "stages"],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "program_id": { "type": "integer", "minimum": 0, "maximum": 3 },
     "version": { "type": "integer", "minimum": 1 },
     "name": { "type": "string", "minLength": 1, "maxLength": 40 },
@@ -22,13 +22,14 @@
             "properties": {
               "type": { "const": "pump" },
               "duration_ms": { "type": "integer", "minimum": 1000, "maximum": 900000 },
-              "pump_pwm_percent": { "type": "integer", "minimum": 0, "maximum": 100 }
+              "pump_pwm_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+              "pulse_count": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "0 means continuous pulses until duration_ms" }
             }
           },
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "duration_ms", "rpm", "pulse_us", "injector_mask", "pump_pwm_percent"],
+            "required": ["type", "duration_ms", "rpm", "pulse_us", "injector_mask", "pump_pwm_percent", "pulse_count"],
             "properties": {
               "type": { "const": "inject" },
               "duration_ms": { "type": "integer", "minimum": 1000, "maximum": 900000 },
