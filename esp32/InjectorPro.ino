@@ -37,7 +37,8 @@ static constexpr uint8_t PIN_BACK = 33;
 static constexpr uint8_t INJ_PINS[4] = {25, 26, 27, 14};
 static constexpr uint8_t PIN_PUMP = 32;
 static constexpr uint8_t PIN_RAIL = 15;
-static constexpr uint8_t TEST_PINS[6] = {25, 26, 27, 14, 32, 15};
+static constexpr uint8_t TEST_PINS[] = {25, 26, 27, 14, 32};
+static constexpr uint8_t TEST_PIN_COUNT = sizeof(TEST_PINS) / sizeof(TEST_PINS[0]);
 static uint8_t ledTestChannel = 0;
 static bool ledTestOn = false;
 
@@ -1100,6 +1101,16 @@ void drawLeakScreen(uint8_t phase) {
 void drawRunScreen() {
   display.clearDisplay();
   drawTitle("RUN");
+  if (currentStage >= activeProgram.stageCount) {
+    display.setCursor(2, 24);
+    display.print(runState == RUN_WAIT_VOLUME ? "ENTER FLOW VOLUMES" : "PROGRAM COMPLETE");
+    display.setCursor(2, 44);
+    display.print("ALL OUTPUTS OFF");
+    display.setCursor(2, 60);
+    display.print("BACK: RETURN");
+    display.display();
+    return;
+  }
   display.setCursor(2, 17);
   display.print("STAGE ");
   display.print(currentStage + 1);
@@ -1119,8 +1130,8 @@ void drawRunScreen() {
 }
 
 void drawPinTestScreen() {
-  static const char *labels[6] = {"INJECTOR 1", "INJECTOR 2", "INJECTOR 3",
-                                  "INJECTOR 4", "PUMP", "RAIL RELAY"};
+  static const char *labels[TEST_PIN_COUNT] = {"INJECTOR 1", "INJECTOR 2", "INJECTOR 3",
+                                               "INJECTOR 4", "PUMP"};
   display.clearDisplay();
   drawTitle("TEST");
   display.setCursor(2, 20);
@@ -1128,20 +1139,20 @@ void drawPinTestScreen() {
   display.setCursor(2, 36);
   display.print("LED: ");
   display.print(ledTestOn ? "ON" : "OFF");
-  display.setCursor(2, 52);
+  display.setCursor(2, 48);
   display.print("NEXT/PREV: PIN");
-  display.setCursor(2, 58);
-  display.print("OK: ON/OFF  BACK: EXIT");
+  display.setCursor(2, 60);
+  display.print("OK: TOGGLE BACK: EXIT");
   display.display();
 }
 
 void allTestPinsLow() {
-  for (uint8_t i = 0; i < 6; ++i) digitalWrite(TEST_PINS[i], LOW);
+  for (uint8_t i = 0; i < TEST_PIN_COUNT; ++i) digitalWrite(TEST_PINS[i], LOW);
   ledTestOn = false;
 }
 
 void applyLedTest() {
-  for (uint8_t i = 0; i < 6; ++i) digitalWrite(TEST_PINS[i], LOW);
+  for (uint8_t i = 0; i < TEST_PIN_COUNT; ++i) digitalWrite(TEST_PINS[i], LOW);
   if (ledTestOn) digitalWrite(TEST_PINS[ledTestChannel], HIGH);
 }
 
@@ -1396,7 +1407,7 @@ void handleUiInput() {
   } else if (screen == SCREEN_PIN_TEST) {
     if (next || prev) {
       allTestPinsLow();
-      ledTestChannel = next ? (ledTestChannel + 1) % 6 : (ledTestChannel + 5) % 6;
+      ledTestChannel = next ? (ledTestChannel + 1) % TEST_PIN_COUNT : (ledTestChannel + TEST_PIN_COUNT - 1) % TEST_PIN_COUNT;
     }
     if (ok) {
       ledTestOn = !ledTestOn;
