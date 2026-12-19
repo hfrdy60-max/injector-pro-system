@@ -9,6 +9,7 @@
  * resistance circuit and pump calibration before enabling real outputs.
  */
 #include <Arduino.h>
+#include <math.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -1300,7 +1301,7 @@ void handleUiInput() {
 
   // Hold NEXT + PREV for 3 seconds on HOME to enter GPIO LED diagnostics.
   // Disconnect the entire 12 V power stage before using this screen.
-  if (screen == SCREEN_HOME && nextButton.heldFor(3000) && prevButton.heldFor(3000)) {
+  if (screen == SCREEN_HOME && !outputsReady() && nextButton.heldFor(3000) && prevButton.heldFor(3000)) {
     nextButton.consumeHold();
     prevButton.consumeHold();
     stopAllOutputs();
