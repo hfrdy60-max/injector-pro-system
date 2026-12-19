@@ -5,7 +5,7 @@
   "name": "معمولی",
   "notes": "اعداد تزریق از جدول شستشوی نسخه قبلی استخراج شده‌اند. PWM پمپ 50 درصد مقدار اولیه قابل تنظیم است و تا زمان تأیید مدار و کالیبراسیون، مقدار ایمنی قطعی نیست.",
   "stages": [
-    { "type": "pump", "duration_ms": 10000, "pump_pwm_percent": 50, "pulse_count": 0 },
+    { "type": "pump", "duration_ms": 10000, "pump_pwm_percent": 50 },
     { "type": "inject", "duration_ms": 20000, "rpm": 800, "pulse_us": 2500, "injector_mask": 15, "pump_pwm_percent": 50, "pulse_count": 0 },
     { "type": "inject", "duration_ms": 20000, "rpm": 1500, "pulse_us": 3000, "injector_mask": 15, "pump_pwm_percent": 50, "pulse_count": 0 },
     { "type": "inject", "duration_ms": 20000, "rpm": 2500, "pulse_us": 3800, "injector_mask": 15, "pump_pwm_percent": 50, "pulse_count": 0 },
