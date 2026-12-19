@@ -66,7 +66,7 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
         ?: return defaultNormalStages()
     return try {
         val array = JSONArray(raw)
-        if (array.length() !in 1..15) return defaultNormalStages()
+        if (array.length() !in 1..16) return defaultNormalStages()
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
             val type = item.optInt("type", 2).coerceIn(1, 3)
@@ -597,7 +597,7 @@ private fun ProgramEditor(
                 }
             }
         }
-        OutlinedButton(onClick = onAdd, enabled = stages.size < 15, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = onAdd, enabled = stages.size < 16, modifier = Modifier.fillMaxWidth()) {
             Text("افزودن مرحله")
         }
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره روی گوشی") }
