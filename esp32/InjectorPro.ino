@@ -243,7 +243,14 @@ void IRAM_ATTR injectorTimerCallback(void *) {
 
 void startInjectorPulse(uint16_t rpm, uint16_t pulseUs, uint8_t mask) {
   if (!outputsReady() || !injTimer || (mask & 0x0F) == 0) return;
-  stopAllOutputs();
+  // Stop only injector timing; keep the pump PWM set by the current stage.
+  esp_timer_stop(injTimer);
+  portENTER_CRITICAL(&injMux);
+  injRun = false;
+  injStarted = false;
+  for (uint8_t i = 0; i < 4; ++i) injOpen[i] = false;
+  portEXIT_CRITICAL(&injMux);
+  injectorsOffRaw();
   digitalWrite(PIN_RAIL, HIGH);
   injRpm = rpm;
   injPulseUs = pulseUs;
@@ -324,7 +331,9 @@ void enterFault(const String &reason) {
   smartRun = false;
 }
 
-bool startProgram(const ProgramData &p, bool fromSmart) {
+bool expectsFlowReadings = false;
+
+bool startProgram(const ProgramData &p, bool fromSmart, bool flowMode = false) {
   String why;
   if (!validateProgram(p, why)) {
     faultText = "INVALID_" + why;
@@ -346,7 +355,9 @@ bool startProgram(const ProgramData &p, bool fromSmart) {
   runRemainingMs = p.stages[0].durationMs;
   runState = RUNNING;
   smartRun = fromSmart;
+  expectsFlowReadings = flowMode;
   faultText = "NONE";
+  applyStage(activeProgram.stages[0]);
   return true;
 }
 
@@ -503,11 +514,13 @@ ProgramData makeManualProgram() {
 void handleStartRequest() {
   const String mode = server.arg("mode");
   ProgramData p = {};
+  bool flowMode = false;
   if (mode == "normal") {
     if (!loadProgramSlot(0, p)) p = makeNormalProgram();
   } else if (mode == "manual") {
     p = makeManualProgram();
   } else if (mode == "flow") {
+    flowMode = true;
     p.schemaVersion = PROGRAM_SCHEMA_VERSION;
     p.programVersion = 1;
     p.stageCount = 1;
@@ -522,7 +535,7 @@ void handleStartRequest() {
     return;
   }
   const bool fromSmart = true;
-  if (!startProgram(p, fromSmart)) {
+  if (!startProgram(p, fromSmart, flowMode)) {
     const int code = faultText == "OUTPUTS_LOCKED" ? 423 : 422;
     sendJson(code, "{\"ok\":false,\"error\":\"" + faultText + "\"}");
     return;
@@ -631,6 +644,16 @@ void drawNumber1(int16_t x, int16_t y, uint16_t value) {
   display.print(value / 10);
   display.print('.');
   display.print(value % 10);
+}
+void drawPressure(int16_t x, int16_t y, int16_t valueBarX100) {
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(x, y);
+  display.print(valueBarX100 / 100);
+  display.print('.');
+  const int remainder = abs(valueBarX100 % 100);
+  if (remainder < 10) display.print('0');
+  display.print(remainder);
 }
 void drawTitle(const char *rightText) {
   display.setTextSize(1);
@@ -775,7 +798,7 @@ void drawLeakScreen(uint8_t phase) {
     drawFa(NC_P1, 124, 22);
     display.setCursor(2, 27);
     display.print("P1: ");
-    drawNumber1(40, 27, pressureP1);
+    drawPressure(40, 27, pressureP1);
     display.setCursor(2, 45);
     display.print("Gauge reading, bar");
     display.setCursor(2, 59);
@@ -793,7 +816,7 @@ void drawLeakScreen(uint8_t phase) {
     drawFa(NC_P2, 124, 22);
     display.setCursor(2, 27);
     display.print("P2: ");
-    drawNumber1(40, 27, pressureP2);
+    drawPressure(40, 27, pressureP2);
     display.setCursor(2, 45);
     display.print("Gauge reading, bar");
     display.setCursor(2, 59);
@@ -802,7 +825,7 @@ void drawLeakScreen(uint8_t phase) {
     const int drop = max(0, (int)pressureP1 - (int)pressureP2);
     display.setCursor(2, 22);
     display.print("DROP: ");
-    drawNumber1(43, 22, drop);
+    drawPressure(43, 22, drop);
     display.print(" bar");
     if (drop <= pressureLimit) drawFa(NC_PASS, 124, 39);
     else drawFa(NC_FAIL, 124, 39);
@@ -893,7 +916,7 @@ void requestLocalStart(uint8_t mode) {
     }
   }
 
-  if (!startProgram(p, false)) {
+  if (!startProgram(p, false, mode == 2)) {
     screen = SCREEN_LOCKED;
   } else {
     screen = SCREEN_RUN;
@@ -1058,6 +1081,13 @@ void loop() {
     }
   }
 
+  if (runState == RUN_WAIT_VOLUME && screen == SCREEN_RUN) {
+    flowChannel = 0;
+    screen = SCREEN_FLOW_VALUES;
+  } else if (runState == RUN_FINISHED && screen == SCREEN_RUN) {
+    screen = SCREEN_MODE;
+    uiMessage = "DONE";
+  }
   if (runState == RUN_FAULT && screen != SCREEN_LOCKED) screen = SCREEN_LOCKED;
   delay(2);
 }
