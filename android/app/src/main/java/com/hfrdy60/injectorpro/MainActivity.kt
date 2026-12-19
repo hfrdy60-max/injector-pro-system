@@ -201,7 +201,7 @@ private class InjectorApi {
     }
 
     fun stop(callback: (Boolean, String) -> Unit) {
-        stopHeartbeat()
+        // STOP is an emergency command; keep the normal heartbeat session alive afterward.
         post("/api/stop", emptyMap(), callback)
     }
 
@@ -272,6 +272,7 @@ private fun InjectorRoot() {
                 }
             }
         ) { padding ->
+            Box(Modifier.padding(padding)) {
             when (tab) {
                 0 -> HomeScreen(
                     connected = connected,
@@ -293,7 +294,17 @@ private fun InjectorRoot() {
                     leakP2 = leakP2, onLeakP2 = { leakP2 = it },
                     leakTimer = leakTimer,
                     leakRemaining = leakRemaining,
-                    onStartLeakTimer = { leakTimer = true },
+                    onStartLeakTimer = {
+                        if (!connected) {
+                            message = "ابتدا دستگاه را متصل کن."
+                        } else {
+                            api.stop { ok, response ->
+                                message = if (ok) "خروجی‌ها متوقف شدند. قرائت اول را ثبت کن." else response
+                                api.startHeartbeat()
+                                leakTimer = true
+                            }
+                        }
+                    },
                     onStart = { mode, params ->
                         if (!connected) {
                             message = "ابتدا از زبانه دستگاه به INJECTOR-PRO وصل شو."
@@ -365,6 +376,7 @@ private fun InjectorRoot() {
                         }
                     }
                 )
+            }
             }
         }
     }
