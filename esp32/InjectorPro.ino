@@ -444,7 +444,6 @@ void handleHealth() {
                       runState == RUN_FINISHED ? "FINISHED" : "IDLE";
   String json = "{\"device\":\"INJECTOR-PRO\",\"firmware\":\"0.1.0\",";
   json += "\"ssid\":\"" + String(AP_SSID) + "\",";
-  json += "\"password\":\"" + apPassword + "\",";
   json += "\"ip\":\"192.168.4.1\",";
   json += "\"clients\":" + String(WiFi.softAPgetStationNum()) + ",";
   json += "\"state\":\"" + String(state) + "\",";
@@ -551,6 +550,7 @@ void handleStopRequest() {
   stopAllOutputs();
   runState = RUN_IDLE;
   smartRun = false;
+  screen = SCREEN_MODE;
   faultText = "STOPPED_BY_USER";
   sendJson(200, "{\"ok\":true,\"state\":\"STOPPED\"}");
 }
