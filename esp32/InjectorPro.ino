@@ -119,6 +119,7 @@ uint32_t stageStartedAt = 0;
 uint32_t runRemainingMs = 0;
 bool smartRun = false;
 uint32_t lastHeartbeatAt = 0;
+bool phoneModeActive = false;
 String faultText = "NONE";
 bool stopUiPending = false;
 
@@ -531,7 +532,6 @@ void tickEngine() {
 // ------------------------ WIFI / HTTP API ------------------------
 String apPassword;
 const char *AP_SSID = "INJECTOR-PRO";
-bool phoneModeActive = false;
 
 String makeApPassword() {
   netPrefs.begin("network", false);
