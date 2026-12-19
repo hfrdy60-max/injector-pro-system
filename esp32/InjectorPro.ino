@@ -14,9 +14,10 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_SSD1306.h> // TEMPORARY PLACEHOLDER ONLY: not confirmed for SSD3106
 
 #include "fa_bitmaps.h"
 #include "fa_extra.h"
@@ -41,7 +42,7 @@ static constexpr uint8_t INJ_PINS[4] = {25, 26, 27, 14};
 static constexpr uint8_t PIN_PUMP = 32;
 static constexpr uint8_t PIN_RAIL = 15;
 
-static constexpr uint8_t OLED_ADDRESS = 0x3C;
+static constexpr uint8_t OLED_ADDRESS = 0x3C; // Must confirm with I2C scanner; controller/driver still unverified.
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
 static constexpr uint8_t PUMP_PWM_BITS = 10;
 static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
