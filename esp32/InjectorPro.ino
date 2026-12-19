@@ -1026,7 +1026,7 @@ void handleUiInput() {
         else if (selectedMode == 2) screen = SCREEN_FLOW;
         else { pressureP1X100 = 500; pressureP2X100 = 500; screen = SCREEN_LEAK_P1; }
       }
-      if (back) screen = SCREEN_HOME;
+      if (back) screen = SCREEN_MENU;
       break;
 
     case SCREEN_NORMAL:
@@ -1183,7 +1183,7 @@ void setup() {
     faultText = "INJECTOR_TIMER_INIT";
   }
 
-  screen = SCREEN_HOME;
+  screen = SCREEN_MENU; // V5-style direct function selector at boot.
   showCurrentScreen();
 }
 
