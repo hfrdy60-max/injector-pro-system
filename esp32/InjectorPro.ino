@@ -1,7 +1,7 @@
 /*
  * INJECTOR PRO - ESP32 menu + four operation modes
  * Target: ESP32 DevKit V1, Arduino-ESP32 Core 3.3.x
- * Display: I2C OLED 128x64, SSD1306-compatible, address 0x3C
+ * Display: owner-reported SSD3106, 128x64; driver/address must be verified.
  *
  * IMPORTANT:
  * The power stage is deliberately locked by default. Confirm the final
