@@ -904,6 +904,7 @@ bool runResistanceCheck(uint8_t mode) {
     digitalWrite(PIN_RAIL, LOW);
     for (uint8_t i = 0; i < 4; ++i) digitalWrite(INJ_PINS[i], LOW);
 
+    digitalWrite(INJ_PINS[channel], HIGH); // Pulse only this injector MOSFET for the resistance test.
     const uint32_t started = millis();
     uint32_t lastSampleAt = 0;
     uint8_t sampleCount = 0;
