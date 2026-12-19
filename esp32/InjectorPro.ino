@@ -830,10 +830,9 @@ void drawLeakScreen(uint8_t phase) {
     display.print("DROP: ");
     drawPressure(43, 22, drop);
     display.print(" bar");
-    if (drop <= pressureLimit) drawFa(NC_PASS, 124, 39);
-    else drawFa(NC_FAIL, 124, 39);
+    drawFa(NC_DROP, 124, 39);
     display.setCursor(2, 59);
-    display.print("OK/BACK: MENU");
+    display.print("DROP ONLY / NO LIMIT");
   }
   display.display();
 }
