@@ -252,6 +252,7 @@ private fun InjectorRoot() {
     var leakP1 by remember { mutableStateOf("3.00") }
     var leakP2 by remember { mutableStateOf("3.00") }
     var leakTimer by remember { mutableStateOf(false) }
+    var leakCompleted by remember { mutableStateOf(false) }
     var leakRemaining by remember { mutableIntStateOf(10) }
 
     LaunchedEffect(leakTimer) {
@@ -262,6 +263,7 @@ private fun InjectorRoot() {
                 leakRemaining = 9 - it
             }
             leakTimer = false
+            leakCompleted = true
         }
     }
 
@@ -301,9 +303,10 @@ private fun InjectorRoot() {
                     flowPulse = flowPulse, onFlowPulse = { flowPulse = it },
                     flowSeconds = flowSeconds, onFlowSeconds = { flowSeconds = it },
                     flowVolumes = flowVolumes,
-                    leakP1 = leakP1, onLeakP1 = { leakP1 = it },
+                    leakP1 = leakP1, onLeakP1 = { leakP1 = it; leakCompleted = false },
                     leakP2 = leakP2, onLeakP2 = { leakP2 = it },
                     leakTimer = leakTimer,
+                    leakCompleted = leakCompleted,
                     leakRemaining = leakRemaining,
                     onStartLeakTimer = {
                         if (!connected) {
@@ -435,11 +438,13 @@ private fun ModeScreen(
     leakP1: String, onLeakP1: (String) -> Unit,
     leakP2: String, onLeakP2: (String) -> Unit,
     leakTimer: Boolean,
+    leakCompleted: Boolean,
     leakRemaining: Int,
     onStartLeakTimer: () -> Unit,
     onStart: (Mode, Map<String, String>) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val volumeNumbers = flowVolumes.mapNotNull { it.toDoubleOrNull() }
     val flowSpread = if (volumeNumbers.size == 4 && volumeNumbers.average() > 0.0) {
         (volumeNumbers.maxOrNull()!! - volumeNumbers.minOrNull()!!) / volumeNumbers.average() * 100.0
@@ -493,8 +498,20 @@ private fun ModeScreen(
                 if (flowSpread != null) {
                     Text("اختلاف بیشینه تا کمینه نسبت به میانگین: " +
                         String.format(Locale.US, "%.1f", flowSpread) + "٪")
+                    Button(onClick = {
+                        val report = JSONObject().apply {
+                            put("type", "flow_manual")
+                            put("volumes_ml", JSONArray(volumeNumbers))
+                            put("spread_percent", flowSpread)
+                            put("saved_at_epoch_ms", System.currentTimeMillis())
+                        }
+                        context.getSharedPreferences("injector_pro", 0)
+                            .edit().putString("last_flow_report", report.toString()).apply()
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("ذخیره گزارش دبی روی گوشی")
+                    }
                 } else {
-                    Text("برای محاسبه اختلاف، هر چهار حجم را وارد کن.")
+                    Text("برای محاسبه و ذخیره گزارش، هر چهار حجم را وارد کن.")
                 }
                 Text("این نسخه فلومتر ندارد؛ نتیجه فقط بر اساس حجم‌هایی است که اپراتور وارد می‌کند.")
             }
@@ -512,6 +529,25 @@ private fun ModeScreen(
                     val drop = (p1 - p2).coerceAtLeast(0.0)
                     Text("افت ثبت‌شده: " + String.format(Locale.US, "%.2f", drop) + " bar")
                     Text("این نسخه افت را گزارش می‌کند؛ حد قبولی باید با مشخصات دستگاه تعیین شود.")
+                    Button(
+                        onClick = {
+                            val report = JSONObject().apply {
+                                put("type", "leak_manual_gauge")
+                                put("p1_bar", p1)
+                                put("p2_bar", p2)
+                                put("drop_bar", drop)
+                                put("hold_seconds", 10)
+                                put("saved_at_epoch_ms", System.currentTimeMillis())
+                            }
+                            context.getSharedPreferences("injector_pro", 0)
+                                .edit().putString("last_leak_report", report.toString()).apply()
+                        },
+                        enabled = leakCompleted,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("ذخیره گزارش نشتی روی گوشی") }
+                    if (!leakCompleted) {
+                        Text("ابتدا باید تایمر ۱۰ ثانیه‌ای کامل شود.")
+                    }
                 }
             }
         }
