@@ -378,8 +378,11 @@ private fun InjectorRoot() {
                         api.get("/api/health") { ok, response ->
                             connected = ok
                             val smartEnabled = if (ok) {
-                                try { JSONObject(response).optBoolean("phone_mode", false) }
-                                catch (_: Exception) { false }
+                                try {
+                                    val jsonStart = response.indexOf('{')
+                                    jsonStart >= 0 &&
+                                        JSONObject(response.substring(jsonStart)).optBoolean("phone_mode", false)
+                                } catch (_: Exception) { false }
                             } else false
                             phoneModeEnabled = smartEnabled
                             healthText = response
