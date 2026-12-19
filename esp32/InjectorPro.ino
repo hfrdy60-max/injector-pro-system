@@ -46,7 +46,7 @@ static constexpr uint32_t PUMP_PWM_HZ = 20000;
 static constexpr uint8_t PUMP_PWM_BITS = 10;
 static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
 
-static constexpr uint8_t MAX_STAGES = 16;
+static constexpr uint8_t MAX_STAGES = 20;
 static constexpr uint8_t STAGE_PUMP = 1;
 static constexpr uint8_t STAGE_INJECT = 2;
 static constexpr uint8_t STAGE_WAIT = 3;
@@ -74,6 +74,15 @@ struct ProgramData {
   uint8_t stageCount;
   uint8_t reserved[3];
   ProgramStage stages[MAX_STAGES];
+};
+
+// Binary layout used by earlier firmware with 16 stages. Kept for safe NVS migration.
+struct ProgramDataV2_16 {
+  uint16_t schemaVersion;
+  uint16_t programVersion;
+  uint8_t stageCount;
+  uint8_t reserved[3];
+  ProgramStage stages[16];
 };
 
 struct ManualSettings {
@@ -355,18 +364,22 @@ ProgramData makeNormalProgram() {
 // V5 TST_FULL flow profile: five 3-second RPM/pulse steps (15 seconds total).
 static const uint16_t FLOW_RPM[5] = {2000, 3000, 4000, 5000, 6000};
 static const uint16_t FLOW_PULSE_US[5] = {3000, 5000, 7000, 9000, 10000};
-static constexpr uint32_t FLOW_TOTAL_MS = 15000;
-static constexpr uint32_t FLOW_STEP_MS = FLOW_TOTAL_MS / 5;
+static constexpr uint8_t FLOW_CYCLES = 4; // V5 default cfg.timeSec = 60 seconds
+static constexpr uint8_t FLOW_STAGE_COUNT = 5 * FLOW_CYCLES;
+static constexpr uint32_t FLOW_CYCLE_MS = 15000;
+static constexpr uint32_t FLOW_TOTAL_MS = FLOW_CYCLE_MS * FLOW_CYCLES;
+static constexpr uint32_t FLOW_STEP_MS = FLOW_CYCLE_MS / 5;
 
 ProgramData makeFlowProgram() {
   ProgramData p = {};
   p.schemaVersion = PROGRAM_SCHEMA_VERSION;
   p.programVersion = 1;
-  p.stageCount = 5;
-  for (uint8_t i = 0; i < 5; ++i) {
+  p.stageCount = FLOW_STAGE_COUNT;
+  for (uint8_t i = 0; i < FLOW_STAGE_COUNT; ++i) {
+    const uint8_t profileIndex = i % 5;
     p.stages[i] = {
       STAGE_INJECT, 0x0F, DEFAULT_PUMP_PWM, 0,
-      FLOW_RPM[i], FLOW_PULSE_US[i], FLOW_STEP_MS, 0
+      FLOW_RPM[profileIndex], FLOW_PULSE_US[profileIndex], FLOW_STEP_MS, 0
     };
   }
   return p;
@@ -387,9 +400,33 @@ bool loadProgramSlot(uint8_t slot, ProgramData &p) {
   char key[8];
   snprintf(key, sizeof(key), "slot%u", slot);
   prefs.begin("programs", true);
-  const size_t got = prefs.getBytes(key, &p, sizeof(p));
+  const size_t storedLength = prefs.getBytesLength(key);
+
+  if (storedLength == sizeof(p)) {
+    const size_t got = prefs.getBytes(key, &p, sizeof(p));
+    prefs.end();
+    return got == sizeof(p);
+  }
+
+  // Migrate records written by the previous 16-stage layout without erasing them.
+  if (storedLength == sizeof(ProgramDataV2_16)) {
+    ProgramDataV2_16 oldData = {};
+    const size_t got = prefs.getBytes(key, &oldData, sizeof(oldData));
+    prefs.end();
+    if (got != sizeof(oldData) || oldData.schemaVersion != PROGRAM_SCHEMA_VERSION ||
+        oldData.stageCount == 0 || oldData.stageCount > 16) return false;
+
+    p = {};
+    p.schemaVersion = oldData.schemaVersion;
+    p.programVersion = oldData.programVersion;
+    p.stageCount = oldData.stageCount;
+    memcpy(p.stages, oldData.stages, oldData.stageCount * sizeof(ProgramStage));
+    String why;
+    return validateProgram(p, why);
+  }
+
   prefs.end();
-  return got == sizeof(p);
+  return false;
 }
 
 void enterFault(const String &reason) {
