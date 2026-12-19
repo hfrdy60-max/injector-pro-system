@@ -956,7 +956,7 @@ void drawHome() {
   display.setCursor(2, 42);
   display.print("HOLD OK 10s: PHONE");
   display.setCursor(2, 56);
-  display.print("N+P 3s: GPIO LED TEST");
+  display.print("N+P 3s: LED TEST");
   display.display();
 }
 
@@ -1002,7 +1002,7 @@ void drawModeScreen() {
   }
   display.setTextColor(WHITE);
   display.setCursor(0, 60);
-  display.print("UP/DN MOVE  OK SELECT");
+  display.print("UP/DN MOVE OK SELECT");
   display.display();
 }
 
@@ -1037,7 +1037,7 @@ void drawManual() {
   display.print(values[manualField]);
   display.setTextSize(1);
   display.setCursor(0, 60);
-  display.print("UP/DN:VALUE OK:NEXT/RUN");
+  display.print("UP/DN ADJUST OK NEXT");
   display.display();
 }
 
@@ -1124,16 +1124,16 @@ void drawPinTestScreen() {
   static const char *labels[6] = {"INJECTOR 1", "INJECTOR 2", "INJECTOR 3",
                                   "INJECTOR 4", "PUMP", "RAIL RELAY"};
   display.clearDisplay();
-  drawTitle("GPIO TEST");
+  drawTitle("TEST");
   display.setCursor(2, 20);
   display.print(labels[ledTestChannel]);
   display.setCursor(2, 36);
   display.print("LED: ");
   display.print(ledTestOn ? "ON" : "OFF");
   display.setCursor(2, 52);
-  display.print("NEXT/PREV: PIN OK:TOGGLE");
-  display.setCursor(2, 62);
-  display.print("BACK: EXIT");
+  display.print("NEXT/PREV: PIN");
+  display.setCursor(2, 58);
+  display.print("OK: ON/OFF  BACK: EXIT");
   display.display();
 }
 
@@ -1143,17 +1143,7 @@ void allTestPinsLow() {
 }
 
 void applyLedTest() {
-  allTestPinsLow();
-  if (ledTestOn) digitalWrite(TEST_PINS[ledTestChannel], HIGH);
-}
-
-void allTestPinsLow() {
   for (uint8_t i = 0; i < 6; ++i) digitalWrite(TEST_PINS[i], LOW);
-  ledTestOn = false;
-}
-
-void applyLedTest() {
-  allTestPinsLow();
   if (ledTestOn) digitalWrite(TEST_PINS[ledTestChannel], HIGH);
 }
 
