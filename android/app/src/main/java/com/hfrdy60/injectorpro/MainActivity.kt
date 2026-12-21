@@ -68,8 +68,9 @@ private fun defaultNormalStages(): List<UiStage> {
     return rpm.indices.map { UiStage(rpm[it], pulse[it], 20, type = 2) }
 }
 
-private fun loadStages(context: android.content.Context): List<UiStage> {
-    val raw = context.getSharedPreferences("injector_pro", 0).getString("normal_steps", null)
+private fun loadStages(context: android.content.Context, slot: Int = 0): List<UiStage> {
+    val prefs = context.getSharedPreferences("injector_pro", 0)
+    val raw = prefs.getString("program_steps_" + slot.coerceIn(0, 3), if (slot == 0) prefs.getString("normal_steps", null) else null)
         ?: return defaultNormalStages()
     return try {
         val array = JSONArray(raw)
@@ -93,7 +94,7 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
     }
 }
 
-private fun saveStages(context: android.content.Context, stages: List<UiStage>): Boolean {
+private fun saveStages(context: android.content.Context, stages: List<UiStage>, slot: Int = 0): Boolean {
     val array = JSONArray()
     stages.forEach { stage ->
         array.put(JSONObject().apply {
@@ -107,7 +108,7 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>):
         })
     }
     return context.getSharedPreferences("injector_pro", 0)
-        .edit().putString("normal_steps", array.toString()).commit()
+        .edit().putString("program_steps_" + slot.coerceIn(0, 3), array.toString()).commit()
 }
 
 private class InjectorApi {
@@ -214,11 +215,11 @@ private class InjectorApi {
         }
     }
 
-    fun uploadNormal(stages: List<UiStage>, callback: (Boolean, String) -> Unit) {
+    fun uploadNormal(stages: List<UiStage>, slot: Int = 0, callback: (Boolean, String) -> Unit) {
         val values = linkedMapOf(
-            "schema_version" to "3",
+            "schema_version" to "2",
             "version" to "1",
-            "program_id" to "0",
+            "program_id" to slot.coerceIn(0, 3).toString(),
             "stage_count" to stages.size.toString()
         )
         stages.forEachIndexed { index, stage ->
@@ -228,7 +229,7 @@ private class InjectorApi {
             val pump = if (stage.type == 3) 0 else stage.pumpPct
             values["stage" + index] =
                 stage.type.toString() + "," + rpm + "," + pulse + "," +
-                (stage.seconds * 1000) + "," + mask + "," + stage.pulseCount
+                (stage.seconds * 1000) + "," + mask + "," + pump + "," + stage.pulseCount
         }
         post("/api/program", values, callback)
     }
@@ -342,6 +343,7 @@ private fun InjectorRoot() {
     var phoneModeEnabled by remember { mutableStateOf(false) }
     var healthText by remember { mutableStateOf("برای بررسی، گوشی را به Wi-Fi دستگاه متصل کن.") }
     var deviceIp by remember { mutableStateOf("192.168.4.1") }
+    var programSlot by remember { mutableIntStateOf(0) }
 
     val normalStages = remember {
         mutableStateListOf<UiStage>().apply { addAll(loadStages(context)) }
@@ -374,7 +376,8 @@ private fun InjectorRoot() {
         0 -> "INJECTOR PRO"
         1 -> selectedMode.title
         2 -> "برنامه‌ساز"
-        else -> "اتصال دستگاه"
+        3 -> "اتصال دستگاه"
+        else -> "کنترل زنده"
     }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -398,6 +401,7 @@ private fun InjectorRoot() {
                     NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("⌂") }, label = { Text("خانه") })
                     NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("≡") }, label = { Text("برنامه‌ساز") })
                     NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁") }, label = { Text("دستگاه") })
+                    NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("◉") }, label = { Text("کنترل زنده") })
                 }
             }
         ) { padding ->
@@ -504,6 +508,12 @@ private fun InjectorRoot() {
                 )
                 2 -> ProgramEditor(
                     stages = normalStages,
+                    selectedSlot = programSlot,
+                    onSlotChange = { slot ->
+                        programSlot = slot
+                        normalStages.clear()
+                        normalStages.addAll(loadStages(context, slot))
+                    },
                     onChange = { index, updated -> normalStages[index] = updated },
                     onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20, type = 2)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
@@ -515,20 +525,20 @@ private fun InjectorRoot() {
                         }
                     },
                     onSave = {
-                        val saved = saveStages(context, normalStages)
+                        val saved = saveStages(context, normalStages, programSlot)
                         message = if (saved) "برنامه با موفقیت روی گوشی ذخیره شد." else "ذخیره‌سازی روی گوشی ناموفق بود."
                     },
                     onUpload = {
                         if (!connected) message = "ابتدا دستگاه را متصل کن."
                         else if (!phoneModeEnabled) message = "ابتدا Phone Mode را با نگه‌داشتن OK به مدت ۱۰ ثانیه فعال کن."
-                        else api.uploadNormal(normalStages) { ok, response ->
+                        else api.uploadNormal(normalStages, programSlot) { ok, response ->
                             message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
                                       else "ارسال ناموفق بود: " + response
                         }
                     },
                     message = message
                 )
-                else -> DeviceScreen(
+                3 -> DeviceScreen(
                     connected = connected,
                     phoneModeEnabled = phoneModeEnabled,
                     ip = deviceIp,
@@ -771,6 +781,8 @@ private fun ModeScreen(
 @Composable
 private fun ProgramEditor(
     stages: MutableList<UiStage>,
+    selectedSlot: Int,
+    onSlotChange: (Int) -> Unit,
     onChange: (Int, UiStage) -> Unit,
     onAdd: () -> Unit,
     onRemove: (Int) -> Unit,
@@ -783,8 +795,39 @@ private fun ProgramEditor(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
-        Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۲۰ مرحله.")
+        Text("مدیریت برنامه‌های شستشو", style = MaterialTheme.typography.titleLarge)
+        Text("چهار حافظه مستقل برای ساخت و ذخیره برنامه‌های دلخواه؛ هر برنامه حداکثر ۲۰ مرحله.")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            (0..3).forEach { slot ->
+                FilterChip(selected = selectedSlot == slot, onClick = { onSlotChange(slot) }, label = { Text("برنامه " + (slot + 1)) })
+            }
+        }
+        Text("الگوهای آماده")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = {
+                stages.clear()
+                val rpms = listOf(800, 1400, 2200, 3200, 4300, 5500, 6200, 5000, 3500, 2000)
+                stages.addAll(rpms.mapIndexed { i, rpm -> UiStage(rpm, (2200 + i * 550).coerceAtMost(9000), 12, 50, 15, 2) })
+            }) { Text("شتابی") }
+            OutlinedButton(onClick = {
+                stages.clear()
+                val rpms = listOf(1800, 2800, 3800, 4800, 5800, 4800, 3800, 2800, 1800)
+                stages.addAll(rpms.map { rpm -> UiStage(rpm, (3000 + rpm / 3).coerceAtMost(10000), 15, 50, 15, 2) })
+            }) { Text("رانندگی") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = {
+                stages.clear()
+                stages.addAll(listOf(1000, 2000, 3000, 4000, 5000, 6000, 5000, 4000, 3000, 2000).map { rpm -> UiStage(rpm, 3500, 10, 50, 15, 2) })
+            }) { Text("پله‌ای") }
+            OutlinedButton(onClick = {
+                stages.clear()
+                stages.addAll(listOf(1200, 2500, 4000, 5500, 4000, 2500).flatMap { rpm ->
+                    listOf(UiStage(rpm, 2500, 5, 50, 15, 2), UiStage(0, 0, 2, 0, 0, 3))
+                })
+            }) { Text("پالسی") }
+        }
+        Text("مرحله‌ها", style = MaterialTheme.typography.titleMedium)
         stages.forEachIndexed { index, stage ->
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
