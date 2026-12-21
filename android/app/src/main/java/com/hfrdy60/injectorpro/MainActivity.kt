@@ -536,6 +536,12 @@ private fun InjectorRoot() {
                                       else "ارسال ناموفق بود: " + response
                         }
                     },
+                    onRun = {
+                        if (!connected || !phoneModeEnabled) message = "ابتدا اتصال و Phone Mode را فعال کن."
+                        else api.startWithPump(Mode.NORMAL, mapOf("program_id" to programSlot.toString()), 50, 10, { message = it }) { ok, response ->
+                            message = if (ok) "برنامه انتخابی شروع شد. " + response else "شروع برنامه ناموفق بود: " + response
+                        }
+                    },
                     message = message
                 )
                 3 -> DeviceScreen(
@@ -591,6 +597,17 @@ private fun InjectorRoot() {
                             message = if (ok) "توقف ارسال شد. " + response else response
                         }
                     }
+                )
+                else -> LiveControlScreen(
+                    connected = connected,
+                    phoneModeEnabled = phoneModeEnabled,
+                    onApply = { rpm, pulse, pump, mask ->
+                        if (!connected || !phoneModeEnabled) message = "ابتدا اتصال و Phone Mode را فعال کن."
+                        else api.post("/api/live", mapOf("rpm" to rpm.toString(), "pulse_us" to pulse.toString(), "pump_pwm" to pump.toString(), "mask" to mask.toString())) { ok, response ->
+                            message = if (ok) "پارامترها اعمال شدند. " + response else "کنترل زنده رد شد: " + response
+                        }
+                    },
+                    message = message
                 )
             }
             }
@@ -789,6 +806,7 @@ private fun ProgramEditor(
     onMove: (Int, Int) -> Unit,
     onSave: () -> Unit,
     onUpload: () -> Unit,
+    onRun: () -> Unit,
     message: String
 ) {
     Column(
@@ -876,6 +894,7 @@ private fun ProgramEditor(
         }
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ذخیره روی گوشی") }
         Button(onClick = onUpload, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ارسال برنامه به ESP32") }
+        Button(onClick = onRun, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("اجرای همین برنامه") }
         Text(message, style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -918,12 +937,49 @@ private fun NumberInput(
     onValue: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = { new -> onValue(new.filter { it.isDigit() || it == '.' }) },
-        label = { Text(label) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-        modifier = modifier.fillMaxWidth()
-    )
+    val number = value.toDoubleOrNull() ?: 0.0
+    val step = if (value.contains('.')) 0.1 else 1.0
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(onClick = { onValue(if (step < 1.0) String.format(Locale.US, "%.1f", number - step) else (number - step).toInt().toString()) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) { Text("−") }
+        OutlinedTextField(value = value, onValueChange = { new -> onValue(new.filter { it.isDigit() || it == '.' }) }, label = { Text(label) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
+        OutlinedButton(onClick = { onValue(if (step < 1.0) String.format(Locale.US, "%.1f", number + step) else (number + step).toInt().toString()) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) { Text("+") }
+    }
+}
+
+@Composable
+private fun LiveControlScreen(
+    connected: Boolean,
+    phoneModeEnabled: Boolean,
+    onApply: (Int, Int, Int, Int) -> Unit,
+    message: String
+) {
+    var selected by remember { mutableStateOf("rpm") }
+    var rpm by remember { mutableFloatStateOf(1500f) }
+    var pulse by remember { mutableFloatStateOf(3000f) }
+    var pump by remember { mutableFloatStateOf(50f) }
+    var mask by remember { mutableIntStateOf(15) }
+    val value = when (selected) { "rpm" -> rpm; "pulse" -> pulse; else -> pump }
+    val low = when (selected) { "rpm" -> 300f; "pulse" -> 500f; else -> 0f }
+    val high = when (selected) { "rpm" -> 6500f; "pulse" -> 20000f; else -> 100f }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("کنترل زنده", style = MaterialTheme.typography.titleLarge)
+        Text("پارامتر را انتخاب کن و مقدار آن را با ولوم لمسی تغییر بده.")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(selected == "rpm", { selected = "rpm" }, label = { Text("RPM") })
+            FilterChip(selected == "pulse", { selected = "pulse" }, label = { Text("عرض پالس") })
+            FilterChip(selected == "pump", { selected = "pump" }, label = { Text("پمپ") })
+        }
+        Text(when (selected) { "rpm" -> "RPM: " + rpm.toInt(); "pulse" -> "عرض پالس: " + pulse.toInt() + " µs"; else -> "پمپ: " + pump.toInt() + "%" }, style = MaterialTheme.typography.headlineSmall)
+        Slider(value = value.coerceIn(low, high), onValueChange = { v ->
+            when (selected) { "rpm" -> rpm = v; "pulse" -> pulse = v; else -> pump = v }
+        }, valueRange = low..high)
+        Text("انتخاب کانال‌ها")
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            (0..3).forEach { i -> FilterChip(selected = (mask and (1 shl i)) != 0, onClick = { mask = mask xor (1 shl i) }, label = { Text((i + 1).toString()) }) }
+        }
+        Button(onClick = { onApply(rpm.toInt(), pulse.toInt(), pump.toInt(), mask) }, enabled = connected && phoneModeEnabled && mask != 0, modifier = Modifier.fillMaxWidth()) { Text("اعمال پارامترها روی دستگاه") }
+        if (!connected || !phoneModeEnabled) Text("برای کنترل زنده، دستگاه باید متصل و Phone Mode فعال باشد.")
+        Text(message, style = MaterialTheme.typography.bodySmall)
+        Text("این فرمان فقط هنگام اجرای مرحله پالس Smart پذیرفته می‌شود و قفل‌های خروجی Firmware را دور نمی‌زند.")
+    }
 }
