@@ -254,16 +254,22 @@ private class InjectorApi {
             sequenceTask = null
             sequenceId
         }
-        post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) { pumpOk, pumpResponse ->
-            if (id != sequenceId) {
-                post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
-                return@post
+        post("/api/heartbeat", emptyMap()) hb@ { hbOk, hbResponse ->
+            if (id != sequenceId) return@hb
+            if (!hbOk) {
+                callback(false, "HEARTBEAT_REJECTED: " + hbResponse)
+                return@hb
             }
-            if (!pumpOk) {
-                callback(false, "PUMP_COMMAND_REJECTED: " + pumpResponse)
-                return@post
-            }
-            val launch = Runnable {
+            post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) pump@ { pumpOk, pumpResponse ->
+                if (id != sequenceId) {
+                    post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
+                    return@pump
+                }
+                if (!pumpOk) {
+                    callback(false, "PUMP_COMMAND_REJECTED: " + pumpResponse)
+                    return@pump
+                }
+                val launch = Runnable {
                 if (id == sequenceId) {
                     startMode(mode, params) { ok, response ->
                         if (id != sequenceId) {
@@ -278,8 +284,9 @@ private class InjectorApi {
             if (primeSeconds > 0) {
                 onProgress("پمپ فعال شد؛ آماده‌سازی " + primeSeconds + " ثانیه‌ای در حال انجام است.")
                 sequenceTask = sequenceExecutor.schedule(launch, primeSeconds.toLong(), TimeUnit.SECONDS)
-            } else {
-                launch.run()
+                } else {
+                    launch.run()
+                }
             }
         }
     }
