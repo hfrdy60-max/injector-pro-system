@@ -664,7 +664,12 @@ void handleStartRequest() {
   ProgramData p = {};
   bool flowMode = false;
   if (mode == "normal") {
-    if (!loadProgramSlot(0, p)) p = makeNormalProgram();
+    const int requestedSlot = server.hasArg("program_id") ? server.arg("program_id").toInt() : 0;
+    if (requestedSlot < 0 || requestedSlot > 3) {
+      sendJson(400, "{\"ok\":false,\"error\":\"PROGRAM_SLOT\"}");
+      return;
+    }
+    if (!loadProgramSlot((uint8_t)requestedSlot, p)) p = makeNormalProgram();
   } else if (mode == "manual") {
     p = makeManualProgram();
   } else if (mode == "flow") {
@@ -688,6 +693,39 @@ void handleStartRequest() {
   activePhoneMode = mode;
   setPhoneRunScreen();
   sendJson(200, "{\"ok\":true,\"state\":\"RUNNING\"}");
+}
+
+void handleLiveControl() {
+  if (!phoneModeActive || WiFi.softAPgetStationNum() == 0 ||
+      lastHeartbeatAt == 0 || millis() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
+    sendJson(403, "{\"ok\":false,\"error\":\"PHONE_MODE_OR_HEARTBEAT_REQUIRED\"}");
+    return;
+  }
+  if (runState != RUNNING || !smartRun || currentStage >= activeProgram.stageCount ||
+      activeProgram.stages[currentStage].type != STAGE_INJECT) {
+    sendJson(409, "{\"ok\":false,\"error\":\"NO_LIVE_INJECT_STAGE\"}");
+    return;
+  }
+  if (!outputsReady()) {
+    sendJson(423, "{\"ok\":false,\"error\":\"OUTPUTS_LOCKED\"}");
+    return;
+  }
+  const int rpm = server.arg("rpm").toInt();
+  const int pulse = server.arg("pulse_us").toInt();
+  const int pump = server.arg("pump_pwm").toInt();
+  const int mask = server.arg("mask").toInt();
+  if (rpm < 300 || rpm > 6500 || pulse < 500 || pulse > 20000 ||
+      pump < 0 || pump > 100 || mask < 1 || mask > 15) {
+    sendJson(422, "{\"ok\":false,\"error\":\"LIVE_PARAMETER_RANGE\"}");
+    return;
+  }
+  ProgramStage &stage = activeProgram.stages[currentStage];
+  stage.rpm = (uint16_t)rpm;
+  stage.pulseUs = (uint16_t)pulse;
+  stage.pumpPct = (uint8_t)pump;
+  stage.mask = (uint8_t)mask;
+  applyStage(stage);
+  sendJson(200, "{\"ok\":true,\"live\":true,\"stage\":" + String(currentStage) + "}");
 }
 
 void handleStopRequest() {
@@ -799,6 +837,7 @@ void setupNetwork() {
   server.on("/api/heartbeat", HTTP_POST, handleHeartbeat);
   server.on("/api/program", HTTP_POST, handleProgramUpload);
   server.on("/api/start", HTTP_POST, handleStartRequest);
+  server.on("/api/live", HTTP_POST, handleLiveControl);
   server.on("/api/stop", HTTP_POST, handleStopRequest);
   server.on("/api/flow-report", HTTP_POST, handleFlowReport);
   server.on("/api/leak-report", HTTP_POST, handleLeakReport);
