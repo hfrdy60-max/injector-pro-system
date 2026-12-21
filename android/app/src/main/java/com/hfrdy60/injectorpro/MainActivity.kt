@@ -538,8 +538,11 @@ private fun InjectorRoot() {
                     },
                     onRun = {
                         if (!connected || !phoneModeEnabled) message = "ابتدا اتصال و Phone Mode را فعال کن."
-                        else api.startWithPump(Mode.NORMAL, mapOf("program_id" to programSlot.toString()), 50, 10, { message = it }) { ok, response ->
-                            message = if (ok) "برنامه انتخابی شروع شد. " + response else "شروع برنامه ناموفق بود: " + response
+                        else api.uploadNormal(normalStages, programSlot) { uploadOk, uploadResponse ->
+                            if (!uploadOk) message = "ارسال برنامه برای اجرا ناموفق بود: " + uploadResponse
+                            else api.startWithPump(Mode.NORMAL, mapOf("program_id" to programSlot.toString()), 50, 10, { message = it }) { ok, response ->
+                                message = if (ok) "برنامه انتخابی شروع شد. " + response else "شروع برنامه ناموفق بود: " + response
+                            }
                         }
                     },
                     message = message
