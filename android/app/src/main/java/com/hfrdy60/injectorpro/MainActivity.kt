@@ -17,6 +17,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -33,7 +35,13 @@ import java.util.concurrent.TimeUnit
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { InjectorRoot() } }
+        val palette = darkColorScheme(
+            primary = Color(0xFF56E0C0), onPrimary = Color(0xFF06251F),
+            secondary = Color(0xFF8DAAFF), tertiary = Color(0xFFFFB86B),
+            background = Color(0xFF0A1118), surface = Color(0xFF121D27),
+            surfaceVariant = Color(0xFF1B2A36), error = Color(0xFFFF647C)
+        )
+        setContent { MaterialTheme(colorScheme = palette) { Surface(color = palette.background) { InjectorRoot() } } }
     }
 }
 
@@ -57,8 +65,7 @@ private enum class Mode(val key: String, val title: String, val description: Str
 private fun defaultNormalStages(): List<UiStage> {
     val rpm = listOf(800, 1500, 2500, 3500, 4500, 3000, 2000, 1200, 4000, 2800, 1800, 1000)
     val pulse = listOf(2500, 3000, 3800, 4600, 5400, 4200, 3400, 2800, 5000, 4000, 3200, 2600)
-    return listOf(UiStage(0, 0, 10, 50, 0, 1)) +
-        rpm.indices.map { UiStage(rpm[it], pulse[it], 20, type = 2) }
+    return rpm.indices.map { UiStage(rpm[it], pulse[it], 20, type = 2) }
 }
 
 private fun loadStages(context: android.content.Context): List<UiStage> {
@@ -69,7 +76,8 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
         if (array.length() !in 1..20) return defaultNormalStages()
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
-            val type = item.optInt("type", 2).coerceIn(1, 3)
+            val rawType = item.optInt("type", 2)
+            val type = if (rawType == 3 || rawType == 1) 3 else 2
             UiStage(
                 rpm = if (type == 2) item.optInt("rpm", 1500).coerceIn(300, 6500) else 0,
                 pulseUs = if (type == 2) item.optInt("pulse", 3000).coerceIn(500, 20000) else 0,
@@ -85,7 +93,7 @@ private fun loadStages(context: android.content.Context): List<UiStage> {
     }
 }
 
-private fun saveStages(context: android.content.Context, stages: List<UiStage>) {
+private fun saveStages(context: android.content.Context, stages: List<UiStage>): Boolean {
     val array = JSONArray()
     stages.forEach { stage ->
         array.put(JSONObject().apply {
@@ -99,11 +107,12 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>) 
         })
     }
     context.getSharedPreferences("injector_pro", 0)
-        .edit().putString("normal_steps", array.toString()).apply()
+        .edit().putString("normal_steps", array.toString()).commit()
 }
 
 private class InjectorApi {
     private val io = Executors.newSingleThreadExecutor()
+    private val emergencyIo = Executors.newSingleThreadExecutor()
     private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile var baseUrl: String = "http://192.168.4.1"
@@ -229,14 +238,33 @@ private class InjectorApi {
     }
 
     fun stop(callback: (Boolean, String) -> Unit) {
-        // STOP is an emergency command; keep the normal heartbeat session alive afterward.
-        post("/api/stop", emptyMap(), callback)
+        emergencyIo.execute {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(baseUrl.trimEnd('/') + "/api/stop").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 900
+                    readTimeout = 1200
+                    doOutput = true
+                    useCaches = false
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                    outputStream.use { it.write(ByteArray(0)) }
+                }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val response = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                main.post { callback(code in 200..299, "HTTP " + code + "  " + response) }
+            } catch (e: Exception) {
+                main.post { callback(false, "STOP network error: " + (e.message ?: "unknown")) }
+            } finally { connection?.disconnect() }
+        }
     }
 
     fun close() {
         stopHeartbeat()
         io.shutdownNow()
         heartbeatExecutor.shutdownNow()
+        emergencyIo.shutdownNow()
     }
 }
 
@@ -291,7 +319,20 @@ private fun InjectorRoot() {
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Scaffold(
-            topBar = { TopAppBar(title = { Text(pageTitle) }) },
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                TopAppBar(
+                    title = { Text(pageTitle, style = MaterialTheme.typography.titleLarge) },
+                    actions = {
+                        if (connected) TextButton(onClick = {
+                            api.stop { ok, response ->
+                                message = if (ok) "توقف فوری تأیید شد." else "خطا در توقف: " + response
+                            }
+                        }) { Text("توقف فوری", color = MaterialTheme.colorScheme.error) }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                )
+            },
             bottomBar = {
                 NavigationBar {
                     NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("⌂") }, label = { Text("خانه") })
@@ -385,7 +426,7 @@ private fun InjectorRoot() {
                 2 -> ProgramEditor(
                     stages = normalStages,
                     onChange = { index, updated -> normalStages[index] = updated },
-                    onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20)) },
+                    onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20, type = 2)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
                     onMove = { index, direction ->
                         val next = index + direction
@@ -395,8 +436,8 @@ private fun InjectorRoot() {
                         }
                     },
                     onSave = {
-                        saveStages(context, normalStages)
-                        message = "برنامه روی گوشی ذخیره شد."
+                        val saved = saveStages(context, normalStages)
+                        message = if (saved) "برنامه با موفقیت روی گوشی ذخیره شد." else "ذخیره‌سازی روی گوشی ناموفق بود."
                     },
                     onUpload = {
                         if (!connected) message = "ابتدا دستگاه را متصل کن."
@@ -474,8 +515,8 @@ private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> 
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.padding(18.dp)) {
                 Text("وضعیت اتصال", style = MaterialTheme.typography.titleMedium)
                 Text(if (connected) "متصل به دستگاه" else "بدون اتصال")
                 Text(message, style = MaterialTheme.typography.bodySmall)
@@ -483,7 +524,7 @@ private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> 
         }
         Text("انتخاب قابلیت", style = MaterialTheme.typography.titleLarge)
         Mode.entries.forEach { mode ->
-            Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth()) {
+            Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(16.dp)) {
                     Text(mode.title, style = MaterialTheme.typography.titleLarge)
                     Text(mode.description, style = MaterialTheme.typography.bodyMedium)
@@ -530,7 +571,7 @@ private fun ModeScreen(
             Mode.NORMAL -> {
                 Text("پروفایل اولیه: فاز آماده‌سازی ۱۰ ثانیه + ۱۲ مرحله شستشو، هر مرحله ۲۰ ثانیه.")
                 Text("دور و عرض پالس هر مرحله از منوی «برنامه‌ساز» قابل تغییر است.")
-                Button(onClick = { onStart(mode, emptyMap()) }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { onStart(mode, emptyMap()) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                     Text("شروع شستشوی معمولی")
                 }
             }
@@ -544,10 +585,10 @@ private fun ModeScreen(
                         "rpm" to manualRpm,
                         "pulse_us" to manualPulse,
                         "duration_sec" to manualSeconds,
-                        "pump_pwm" to manualPump,
+                        "count" to "0",
                         "mask" to "15"
                     ))
-                }, modifier = Modifier.fillMaxWidth()) { Text("شروع حالت دستی") }
+                }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("شروع حالت دستی") }
             }
             Mode.FLOW -> {
                 Text("پروفایل مرجع نسخه ۵:")
@@ -555,7 +596,7 @@ private fun ModeScreen(
                 Text("هر پله ۳ ثانیه؛ چرخه ۱۵ ثانیه‌ای چهار بار تکرار می‌شود. زمان کل: ۶۰ ثانیه.")
                 Button(onClick = {
                     onStart(mode, emptyMap())
-                }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی ۶۰ ثانیه‌ای") }
+                }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("شروع آزمون دبی ۶۰ ثانیه‌ای") }
                 Text("پس از پایان آزمون، حجم جمع‌شده هر انژکتور را بر حسب mL وارد کن.")
                 flowVolumes.forEachIndexed { index, value ->
                     NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value, { flowVolumes[index] = it })
@@ -645,8 +686,8 @@ private fun ProgramEditor(
         Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
         Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۲۰ مرحله.")
         stages.forEachIndexed { index, stage ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("مرحله " + (index + 1), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         OutlinedButton(onClick = { onMove(index, -1) }, enabled = index > 0) { Text("↑") }
@@ -655,18 +696,12 @@ private fun ProgramEditor(
                         Spacer(Modifier.width(4.dp))
                         OutlinedButton(onClick = { onRemove(index) }, enabled = stages.size > 1) { Text("حذف") }
                     }
-                    val typeLabel = when (stage.type) {
-                        1 -> "پمپ تنها"
-                        3 -> "مکث"
-                        else -> "پالس انژکتور"
-                    }
+                    val typeLabel = if (stage.type == 3) "مکث" else "پالس انژکتور"
                     OutlinedButton(onClick = {
-                        val nextType = when (stage.type) { 1 -> 2; 2 -> 3; else -> 1 }
-                        val nextStage = when (nextType) {
-                            1 -> stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 50, pulseCount = 0)
-                            2 -> stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50, pulseCount = 0)
-                            else -> stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0, pulseCount = 0)
-                        }
+                        val nextType = if (stage.type == 2) 3 else 2
+                        val nextStage = if (nextType == 2)
+                            stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50, pulseCount = 0)
+                        else stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0, pulseCount = 0)
                         onChange(index, nextStage)
                     }) { Text("نوع مرحله: " + typeLabel + "  (تغییر)") }
                     NumberInput("زمان ثانیه", stage.seconds.toString(), {
@@ -682,19 +717,12 @@ private fun ProgramEditor(
                             }, Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            NumberInput("PWM ٪", stage.pumpPct.toString(), {
-                                onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
-                            }, Modifier.weight(1f))
                             NumberInput("کانال‌ها 1..15", stage.mask.toString(), {
                                 onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
                             }, Modifier.weight(1f))
                         }
                         NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
                             onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
-                        })
-                    } else if (stage.type == 1) {
-                        NumberInput("PWM پمپ ٪", stage.pumpPct.toString(), {
-                            onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
                         })
                     }
                 }
@@ -734,7 +762,7 @@ private fun DeviceScreen(
         Card(Modifier.fillMaxWidth()) {
             Text(status, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
         }
-        Button(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("توقف فوری") }
+        Button(onClick = onStop, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error), shape = RoundedCornerShape(16.dp)) { Text("توقف فوری") }
         OutlinedButton(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) { Text("قطع Heartbeat") }
         Text(message, style = MaterialTheme.typography.bodySmall)
     }
