@@ -106,7 +106,7 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>):
             put("pulse_count", stage.pulseCount)
         })
     }
-    context.getSharedPreferences("injector_pro", 0)
+    return context.getSharedPreferences("injector_pro", 0)
         .edit().putString("normal_steps", array.toString()).commit()
 }
 
