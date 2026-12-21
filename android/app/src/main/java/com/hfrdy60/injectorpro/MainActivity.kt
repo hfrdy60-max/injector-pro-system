@@ -515,6 +515,7 @@ private fun InjectorRoot() {
                         normalStages.addAll(loadStages(context, slot))
                     },
                     onChange = { index, updated -> normalStages[index] = updated },
+                    onDuplicate = { index -> if (normalStages.size < 20) normalStages.add(index + 1, normalStages[index]) },
                     onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20, type = 2)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
                     onMove = { index, direction ->
@@ -804,6 +805,7 @@ private fun ProgramEditor(
     selectedSlot: Int,
     onSlotChange: (Int) -> Unit,
     onChange: (Int, UiStage) -> Unit,
+    onDuplicate: (Int) -> Unit,
     onAdd: () -> Unit,
     onRemove: (Int) -> Unit,
     onMove: (Int, Int) -> Unit,
@@ -849,6 +851,7 @@ private fun ProgramEditor(
             }) { Text("پالسی") }
         }
         Text("مرحله‌ها", style = MaterialTheme.typography.titleMedium)
+        Text("تعداد: " + stages.size + "  |  زمان کل: " + stages.sumOf { it.seconds } + " ثانیه", style = MaterialTheme.typography.bodyMedium)
         stages.forEachIndexed { index, stage ->
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -858,6 +861,7 @@ private fun ProgramEditor(
                         Spacer(Modifier.width(4.dp))
                         OutlinedButton(onClick = { onMove(index, 1) }, enabled = index < stages.lastIndex) { Text("↓") }
                         Spacer(Modifier.width(4.dp))
+                        OutlinedButton(onClick = { onDuplicate(index) }, enabled = stages.size < 20) { Text("کپی") }
                         OutlinedButton(onClick = { onRemove(index) }, enabled = stages.size > 1) { Text("حذف") }
                     }
                     val typeLabel = if (stage.type == 3) "مکث" else "پالس انژکتور"
@@ -885,6 +889,9 @@ private fun ProgramEditor(
                                 onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
                             }, Modifier.weight(1f))
                         }
+                        NumberInput("PWM پمپ (%)", stage.pumpPct.toString(), {
+                            onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
+                        })
                         NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
                             onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
                         })
