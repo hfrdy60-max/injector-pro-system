@@ -255,12 +255,15 @@ private class InjectorApi {
             sequenceId
         }
         post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) { pumpOk, pumpResponse ->
-            if (id != sequenceId) return@post
+            if (id != sequenceId) {
+                post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
+                return@post
+            }
             if (!pumpOk) {
                 callback(false, "PUMP_COMMAND_REJECTED: " + pumpResponse)
                 return@post
             }
-            val launch = {
+            val launch = Runnable {
                 if (id == sequenceId) {
                     startMode(mode, params) { ok, response ->
                         if (id != sequenceId) {
