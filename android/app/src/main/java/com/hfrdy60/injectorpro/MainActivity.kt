@@ -113,6 +113,9 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>):
 private class InjectorApi {
     private val io = Executors.newSingleThreadExecutor()
     private val emergencyIo = Executors.newSingleThreadExecutor()
+    private val sequenceExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var sequenceId = 0
+    @Volatile private var sequenceTask: ScheduledFuture<*>? = null
     private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile var baseUrl: String = "http://192.168.4.1"
@@ -237,7 +240,53 @@ private class InjectorApi {
         }
     }
 
+    fun startWithPump(
+        mode: Mode,
+        params: Map<String, String>,
+        pumpPct: Int,
+        primeSeconds: Int,
+        onProgress: (String) -> Unit,
+        callback: (Boolean, String) -> Unit
+    ) {
+        val id = synchronized(this) {
+            sequenceId += 1
+            sequenceTask?.cancel(false)
+            sequenceTask = null
+            sequenceId
+        }
+        post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) { pumpOk, pumpResponse ->
+            if (id != sequenceId) return@post
+            if (!pumpOk) {
+                callback(false, "PUMP_COMMAND_REJECTED: " + pumpResponse)
+                return@post
+            }
+            val launch = {
+                if (id == sequenceId) {
+                    startMode(mode, params) { ok, response ->
+                        if (id != sequenceId) {
+                            stop { _, _ -> }
+                        } else if (!ok) {
+                            post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
+                        }
+                        callback(ok && id == sequenceId, response)
+                    }
+                }
+            }
+            if (primeSeconds > 0) {
+                onProgress("پمپ فعال شد؛ آماده‌سازی " + primeSeconds + " ثانیه‌ای در حال انجام است.")
+                sequenceTask = sequenceExecutor.schedule(launch, primeSeconds.toLong(), TimeUnit.SECONDS)
+            } else {
+                launch()
+            }
+        }
+    }
+
     fun stop(callback: (Boolean, String) -> Unit) {
+        synchronized(this) {
+            sequenceId += 1
+            sequenceTask?.cancel(false)
+            sequenceTask = null
+        }
         emergencyIo.execute {
             var connection: HttpURLConnection? = null
             try {
@@ -265,6 +314,7 @@ private class InjectorApi {
         io.shutdownNow()
         heartbeatExecutor.shutdownNow()
         emergencyIo.shutdownNow()
+        sequenceExecutor.shutdownNow()
     }
 }
 
@@ -391,7 +441,7 @@ private fun InjectorRoot() {
                         if (!connected || !phoneModeEnabled) {
                             message = "ابتدا OK را ۱۰ ثانیه روی دستگاه نگه دار و سپس اتصال را دوباره بررسی کن."
                         } else {
-                            api.startMode(Mode.LEAK, emptyMap()) { ok, response ->
+                            api.startWithPump(Mode.LEAK, emptyMap(), 0, 0, { message = it }) { ok, response ->
                                 if (ok) {
                                     leakCompleted = false
                                     leakTimer = true
@@ -408,34 +458,35 @@ private fun InjectorRoot() {
                         } else if (!phoneModeEnabled) {
                             message = "ابتدا روی دستگاه OK را ۱۰ ثانیه نگه دار و سپس اتصال را دوباره بررسی کن."
                         } else if (mode == Mode.NORMAL) {
-                            api.uploadNormal(normalStages) { ok, response ->
-                                if (ok) api.startMode(mode, params) { startOk, startResponse ->
-                                    message = if (startOk) "فرمان شروع ارسال شد. " + startResponse
-                                              else "شروع رد شد: " + startResponse
-                                } else message = "ذخیره برنامه ناموفق بود: " + response
+                            api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
+                                if (!uploadOk) {
+                                    message = "ذخیره برنامه روی ESP32 ناموفق بود: " + uploadResponse
+                                } else {
+                                    api.startWithPump(mode, params, 50, 10, { message = it }) { startOk, startResponse ->
+                                        message = if (startOk) "شستشوی معمولی شروع شد. " + startResponse
+                                                  else "شروع معمولی رد شد: " + startResponse
+                                    }
+                                }
+                            }
+                        } else if (mode == Mode.MANUAL) {
+                            val pct = manualPump.toIntOrNull()
+                            if (pct == null || pct !in 0..100) {
+                                message = "PWM پمپ باید عددی بین صفر تا ۱۰۰ باشد."
+                            } else {
+                                api.startWithPump(mode, params, pct, 0, { message = it }) { startOk, startResponse ->
+                                    message = if (startOk) "حالت دستی شروع شد. " + startResponse
+                                              else "شروع دستی رد شد: " + startResponse
+                                }
+                            }
+                        } else if (mode == Mode.FLOW) {
+                            api.startWithPump(mode, params, 50, 10, { message = it }) { startOk, startResponse ->
+                                message = if (startOk) "آزمون دبی شروع شد. " + startResponse
+                                          else "شروع تست دبی رد شد: " + startResponse
                             }
                         } else {
-                            api.startMode(mode, params) { ok, response ->
-                                if (ok && mode == Mode.MANUAL) {
-                                    val pct = manualPump.toIntOrNull()
-                                    if (pct == null || pct !in 0..100) {
-                                        api.stop { _, _ -> }
-                                        message = "درصد پمپ نامعتبر بود؛ برای ایمنی فرمان توقف ارسال شد."
-                                    } else {
-                                        api.post("/api/pump", mapOf("pct" to pct.toString())) { pumpOk, pumpResponse ->
-                                            if (pumpOk) message = if (pct == 0)
-                                                "حالت دستی شروع شد؛ پمپ طبق تنظیم روی صفر قرار گرفت."
-                                            else "حالت دستی شروع شد؛ فرمان PWM پمپ ارسال شد. " + pumpResponse
-                                            else {
-                                                api.stop { _, _ -> }
-                                                message = "فرمان پمپ رد شد؛ برای ایمنی اجرای دستی متوقف شد: " + pumpResponse
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    message = if (ok) "فرمان شروع ارسال شد. " + response
-                                              else "شروع رد شد: " + response
-                                }
+                            api.startWithPump(mode, params, 0, 0, { message = it }) { startOk, startResponse ->
+                                message = if (startOk) "تست نشتی شروع شد؛ پمپ خاموش است. " + startResponse
+                                          else "شروع تست نشتی رد شد: " + startResponse
                             }
                         }
                     },
