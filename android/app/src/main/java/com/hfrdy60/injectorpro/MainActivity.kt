@@ -279,7 +279,7 @@ private class InjectorApi {
                 onProgress("پمپ فعال شد؛ آماده‌سازی " + primeSeconds + " ثانیه‌ای در حال انجام است.")
                 sequenceTask = sequenceExecutor.schedule(launch, primeSeconds.toLong(), TimeUnit.SECONDS)
             } else {
-                launch()
+                launch.run()
             }
         }
     }
