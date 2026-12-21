@@ -108,6 +108,7 @@ private class InjectorApi {
     private val main = Handler(Looper.getMainLooper())
     @Volatile var baseUrl: String = "http://192.168.4.1"
     private var heartbeatTask: ScheduledFuture<*>? = null
+    @Volatile private var sessionToken: String = ""
 
     fun get(path: String, callback: (Boolean, String) -> Unit) =
         request("GET", path, emptyMap(), callback)
@@ -130,6 +131,7 @@ private class InjectorApi {
                     readTimeout = 2200
                     useCaches = false
                     setRequestProperty("Accept", "application/json")
+                    if (sessionToken.isNotEmpty() && path != "/api/pair") setRequestProperty("X-Token", sessionToken)
                     if (method == "POST") {
                         doOutput = true
                         setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -154,6 +156,20 @@ private class InjectorApi {
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
+    fun pair(callback: (Boolean, String) -> Unit) {
+        sessionToken = ""
+        post("/api/pair", emptyMap()) { ok, response ->
+            if (ok) {
+                try {
+                    val start = response.indexOf(123.toChar())
+                    val token = JSONObject(response.substring(start)).optString("token", "")
+                    if (token.isBlank()) callback(false, "PAIR_TOKEN_MISSING: " + response)
+                    else { sessionToken = token; callback(true, "PAIR_OK") }
+                } catch (e: Exception) { callback(false, "PAIR_PARSE: " + response) }
+            } else callback(false, response)
+        }
+    }
+
     fun startHeartbeat() {
         if (heartbeatTask != null) return
         heartbeatTask = heartbeatExecutor.scheduleAtFixedRate({
@@ -175,6 +191,7 @@ private class InjectorApi {
                 readTimeout = 1000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                if (sessionToken.isNotEmpty()) setRequestProperty("X-Token", sessionToken)
                 outputStream.use { it.write(ByteArray(0)) }
             }
             connection.responseCode
@@ -187,7 +204,7 @@ private class InjectorApi {
 
     fun uploadNormal(stages: List<UiStage>, callback: (Boolean, String) -> Unit) {
         val values = linkedMapOf(
-            "schema_version" to "2",
+            "schema_version" to "3",
             "version" to "1",
             "program_id" to "0",
             "stage_count" to stages.size.toString()
@@ -199,7 +216,7 @@ private class InjectorApi {
             val pump = if (stage.type == 3) 0 else stage.pumpPct
             values["stage" + index] =
                 stage.type.toString() + "," + rpm + "," + pulse + "," +
-                (stage.seconds * 1000) + "," + mask + "," + pump + "," + stage.pulseCount
+                (stage.seconds * 1000) + "," + mask + "," + stage.pulseCount
         }
         post("/api/program", values, callback)
     }
@@ -410,14 +427,27 @@ private fun InjectorRoot() {
                                         JSONObject(response.substring(jsonStart)).optBoolean("phone_mode", false)
                                 } catch (_: Exception) { false }
                             } else false
-                            phoneModeEnabled = smartEnabled
                             healthText = response
-                            message = when {
-                                !ok -> response
-                                smartEnabled -> "دستگاه شناسایی شد؛ Phone Mode فعال است."
-                                else -> "دستگاه شناسایی شد؛ OK را ۱۰ ثانیه روی دستگاه نگه دار و دوباره بررسی اتصال را بزن."
+                            if (!ok) {
+                                phoneModeEnabled = false
+                                message = response
+                                api.stopHeartbeat()
+                            } else if (smartEnabled) {
+                                api.pair { pairOk, pairResponse ->
+                                    phoneModeEnabled = pairOk
+                                    if (pairOk) {
+                                        message = "دستگاه متصل و جفت‌سازی امن انجام شد."
+                                        api.startHeartbeat()
+                                    } else {
+                                        message = "جفت‌سازی دستگاه ناموفق بود: " + pairResponse
+                                        api.stopHeartbeat()
+                                    }
+                                }
+                            } else {
+                                phoneModeEnabled = false
+                                api.stopHeartbeat()
+                                message = "دستگاه شناسایی شد؛ OK را ۱۰ ثانیه روی دستگاه نگه دار و دوباره بررسی اتصال را بزن."
                             }
-                            if (smartEnabled) api.startHeartbeat() else api.stopHeartbeat()
                         }
                     },
                     onDisconnect = {
