@@ -421,11 +421,11 @@ private fun InjectorRoot() {
                                     if (pct == null || pct !in 0..100) {
                                         api.stop { _, _ -> }
                                         message = "درصد پمپ نامعتبر بود؛ برای ایمنی فرمان توقف ارسال شد."
-                                    } else if (pct == 0) {
-                                        message = "حالت دستی شروع شد؛ پمپ خاموش است. " + response
                                     } else {
                                         api.post("/api/pump", mapOf("pct" to pct.toString())) { pumpOk, pumpResponse ->
-                                            if (pumpOk) message = "حالت دستی شروع شد؛ فرمان PWM پمپ ارسال شد. " + pumpResponse
+                                            if (pumpOk) message = if (pct == 0)
+                                                "حالت دستی شروع شد؛ پمپ طبق تنظیم روی صفر قرار گرفت."
+                                            else "حالت دستی شروع شد؛ فرمان PWM پمپ ارسال شد. " + pumpResponse
                                             else {
                                                 api.stop { _, _ -> }
                                                 message = "فرمان پمپ رد شد؛ برای ایمنی اجرای دستی متوقف شد: " + pumpResponse
@@ -533,19 +533,40 @@ private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> 
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(18.dp)) {
-                Text("وضعیت اتصال", style = MaterialTheme.typography.titleMedium)
-                Text(if (connected) "متصل به دستگاه" else "بدون اتصال", color = if (connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
-                Text(message, style = MaterialTheme.typography.bodySmall)
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(26.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("سامانه هوشمند سرویس انژکتور", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                        Text("کنترل و عیب‌یابی دقیق", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    Surface(shape = RoundedCornerShape(50), color = if (connected) Color(0xFF123D35) else Color(0xFF40212A)) {
+                        Text(if (connected) "● متصل" else "● آفلاین", modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            color = if (connected) Color(0xFF56E0C0) else Color(0xFFFF8495), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                Text(if (connected) "ارتباط Wi-Fi با دستگاه برقرار است." else "برای شروع، گوشی را به شبکه INJECTOR-PRO وصل کن.",
+                    style = MaterialTheme.typography.bodyMedium)
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
             }
         }
-        Text("انتخاب قابلیت", style = MaterialTheme.typography.titleLarge)
-        Mode.entries.forEach { mode ->
-            Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(Modifier.padding(16.dp)) {
-                    Text(mode.title, style = MaterialTheme.typography.titleLarge)
-                    Text(mode.description, style = MaterialTheme.typography.bodyMedium)
+        Text("عملیات دستگاه", style = MaterialTheme.typography.headlineSmall)
+        Mode.entries.forEachIndexed { index, mode ->
+            val symbol = when (mode) { Mode.NORMAL -> "✦"; Mode.MANUAL -> "⌁"; Mode.FLOW -> "◉"; Mode.LEAK -> "◌" }
+            Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Text(symbol, modifier = Modifier.padding(horizontal = 17.dp, vertical = 13.dp),
+                            style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(mode.title, style = MaterialTheme.typography.titleLarge)
+                        Text(mode.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    Text("‹", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }
