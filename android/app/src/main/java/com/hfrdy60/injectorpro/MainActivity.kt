@@ -416,8 +416,26 @@ private fun InjectorRoot() {
                             }
                         } else {
                             api.startMode(mode, params) { ok, response ->
-                                message = if (ok) "فرمان شروع ارسال شد. " + response
-                                          else "شروع رد شد: " + response
+                                if (ok && mode == Mode.MANUAL) {
+                                    val pct = manualPump.toIntOrNull()
+                                    if (pct == null || pct !in 0..100) {
+                                        api.stop { _, _ -> }
+                                        message = "درصد پمپ نامعتبر بود؛ برای ایمنی فرمان توقف ارسال شد."
+                                    } else if (pct == 0) {
+                                        message = "حالت دستی شروع شد؛ پمپ خاموش است. " + response
+                                    } else {
+                                        api.post("/api/pump", mapOf("pct" to pct.toString())) { pumpOk, pumpResponse ->
+                                            if (pumpOk) message = "حالت دستی شروع شد؛ فرمان PWM پمپ ارسال شد. " + pumpResponse
+                                            else {
+                                                api.stop { _, _ -> }
+                                                message = "فرمان پمپ رد شد؛ برای ایمنی اجرای دستی متوقف شد: " + pumpResponse
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    message = if (ok) "فرمان شروع ارسال شد. " + response
+                                              else "شروع رد شد: " + response
+                                }
                             }
                         }
                     },
@@ -518,7 +536,7 @@ private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> 
         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.padding(18.dp)) {
                 Text("وضعیت اتصال", style = MaterialTheme.typography.titleMedium)
-                Text(if (connected) "متصل به دستگاه" else "بدون اتصال")
+                Text(if (connected) "متصل به دستگاه" else "بدون اتصال", color = if (connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
                 Text(message, style = MaterialTheme.typography.bodySmall)
             }
         }
@@ -569,7 +587,7 @@ private fun ModeScreen(
         Text(mode.description, style = MaterialTheme.typography.titleMedium)
         when (mode) {
             Mode.NORMAL -> {
-                Text("پروفایل اولیه: فاز آماده‌سازی ۱۰ ثانیه + ۱۲ مرحله شستشو، هر مرحله ۲۰ ثانیه.")
+                Text("پروفایل شامل ۱۲ مرحله پالس انژکتور است؛ هر مرحله ۲۰ ثانیه. پمپ از کنترل مستقل دستگاه فرمان می‌گیرد.")
                 Text("دور و عرض پالس هر مرحله از منوی «برنامه‌ساز» قابل تغییر است.")
                 Button(onClick = { onStart(mode, emptyMap()) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                     Text("شروع شستشوی معمولی")
@@ -731,8 +749,8 @@ private fun ProgramEditor(
         OutlinedButton(onClick = onAdd, enabled = stages.size < 20, modifier = Modifier.fillMaxWidth()) {
             Text("افزودن مرحله")
         }
-        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره روی گوشی") }
-        Button(onClick = onUpload, modifier = Modifier.fillMaxWidth()) { Text("ارسال برنامه به ESP32") }
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ذخیره روی گوشی") }
+        Button(onClick = onUpload, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ارسال برنامه به ESP32") }
         Text(message, style = MaterialTheme.typography.bodySmall)
     }
 }
