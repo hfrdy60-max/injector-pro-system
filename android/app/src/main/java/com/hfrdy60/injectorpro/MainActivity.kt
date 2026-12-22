@@ -366,19 +366,6 @@ private class InjectorApi {
 private fun InjectorRoot() {
     val context = LocalContext.current
     val api = remember { InjectorApi() }
-    DisposableEffect(api) {
-        api.onHeartbeatLost = {
-            connected = false
-            phoneModeEnabled = false
-            message = "ارتباط Wi-Fi با دستگاه قطع شد؛ خروجی‌ها طبق محافظت Firmware باید خاموش شوند."
-            healthText = "Heartbeat دریافت نشد. شبکه INJECTOR-PRO را دوباره بررسی کن."
-        }
-        onDispose {
-            api.onHeartbeatLost = null
-            api.close()
-        }
-    }
-
     var tab by remember { mutableIntStateOf(0) }
     var selectedMode by remember { mutableStateOf(Mode.NORMAL) }
     var message by remember { mutableStateOf("دستگاه هنوز متصل نشده است.") }
@@ -411,6 +398,19 @@ private fun InjectorRoot() {
     var leakTimer by remember { mutableStateOf(false) }
     var leakCompleted by remember { mutableStateOf(false) }
     var leakRemaining by remember { mutableIntStateOf(60) }
+
+    DisposableEffect(api) {
+        api.onHeartbeatLost = {
+            connected = false
+            phoneModeEnabled = false
+            message = "ارتباط Wi-Fi با دستگاه قطع شد؛ خروجی‌ها طبق محافظت Firmware باید خاموش شوند."
+            healthText = "Heartbeat دریافت نشد. شبکه INJECTOR-PRO را دوباره بررسی کن."
+        }
+        onDispose {
+            api.onHeartbeatLost = null
+            api.close()
+        }
+    }
 
     LaunchedEffect(leakTimer) {
         if (leakTimer) {
