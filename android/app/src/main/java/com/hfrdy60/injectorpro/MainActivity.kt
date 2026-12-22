@@ -502,6 +502,7 @@ private fun InjectorRoot() {
         2 -> "برنامه‌ساز"
         3 -> "اتصال دستگاه"
         4 -> "کنترل زنده"
+        6 -> "رانندگی و شبیه‌ساز موتور"
         else -> "تست مقاومت انژکتورها"
     }
 
@@ -545,6 +546,7 @@ private fun InjectorRoot() {
                     NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁", style = MaterialTheme.typography.titleLarge) }, label = { Text("دستگاه") })
                     NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("◉", style = MaterialTheme.typography.titleLarge) }, label = { Text("کنترل زنده") })
                     NavigationBarItem(selected = tab == 5, onClick = { tab = 5 }, icon = { Text("Ω", style = MaterialTheme.typography.titleLarge) }, label = { Text("مقاومت") })
+                    NavigationBarItem(selected = tab == 6, onClick = { tab = 6 }, icon = { Text("🚗", style = MaterialTheme.typography.titleLarge) }, label = { Text("رانندگی") })
                 }
             }
         ) { padding ->
@@ -760,6 +762,37 @@ private fun InjectorRoot() {
                         }
                     },
                     message = message
+                )
+                6 -> DriveSimulatorScreen(
+                    connected = connected,
+                    phoneModeEnabled = phoneModeEnabled,
+                    message = message,
+                    onStart = { onResult ->
+                        if (!connected || !phoneModeEnabled) {
+                            message = "ابتدا دستگاه را متصل کن و Phone Mode را فعال کن."
+                            onResult(false)
+                        } else {
+                            api.startWithPump(
+                                Mode.MANUAL,
+                                mapOf("rpm" to "1000", "pulse_us" to "2500", "mask" to "15", "count" to "0", "duration_sec" to "900"),
+                                50, 0,
+                                { progress -> message = progress }
+                            ) { ok, response ->
+                                message = if (ok) "حالت رانندگی فعال شد. " + response else "شروع رانندگی ناموفق بود: " + response
+                                onResult(ok)
+                            }
+                        }
+                    },
+                    onLive = { rpm, pulse, pump, mask ->
+                        if (connected && phoneModeEnabled) {
+                            api.post("/api/live", mapOf("rpm" to rpm.toString(), "pulse_us" to pulse.toString(), "pump_pwm" to pump.toString(), "mask" to mask.toString())) { ok, response ->
+                                message = if (ok) "پارامترهای رانندگی اعمال شدند." else "ارسال زنده رد شد: " + response
+                            }
+                        }
+                    },
+                    onStop = {
+                        api.stop { ok, response -> message = if (ok) "رانندگی متوقف شد." else "توقف ناموفق: " + response }
+                    }
                 )
                 else -> ResistanceScreen(
                     connected = connected,
