@@ -1146,8 +1146,8 @@ static void publishStatus(uint64_t nowUs, uint32_t nowMs) {
   s.pulsesPerInjector = pulsesTotal;
   s.pressureBar = sPressure;
   s.supplyV = sSupply;
-  s.estop = estopActive;
-  s.levelLow = levelLowActive;
+  s.estop = false;
+  s.levelLow = false;
   s.resistanceBusy = resistanceBusy;
   s.resistanceDone = resistanceDone;
   s.resistanceAllOk = resistanceAllOk;
@@ -1885,7 +1885,7 @@ static void setupNetwork() {
     WiFi.mode(WIFI_AP);
     apOk = WiFi.softAP(AP_SSID, apPassword.c_str(), 6, false, 2);
   }
-  Serial.printf("softAP %s  ssid=%s  channel=6  key=%s\n", apOk ? "OK" : "FAILED", AP_SSID, apPassword.c_str());
+  (void)apOk;
   server.collectHeaders(HDR_KEYS, 1);
   server.on("/api/health", HTTP_GET, handleHealth);
   server.on("/api/config", HTTP_GET, handleConfigGet);
@@ -2014,13 +2014,6 @@ static void drawTitle(const char *name, const EngineStatus &st) {
   display.drawFastHLine(0, 9, 128, WHITE);
 }
 
-static void sensorLine(const EngineStatus &st, char *buf, size_t n) {
-  buf[0] = 0;
-  size_t o = 0;
-  if (!isnan(st.supplyV)) { const int w = snprintf(buf + o, n - o, "%.1fV ", (double)st.supplyV); if (w > 0) o += (size_t)w; }
-  if (o < n && !isnan(st.pressureBar)) snprintf(buf + o, n - o, "%.2fbar", (double)st.pressureBar);
-}
-
 static void drawInvertedRow(int16_t y, int16_t h, bool sel, const char *text, int16_t tx, int16_t ty) {
   if (sel) { display.fillRect(0, y, 128, h, WHITE); display.setTextColor(BLACK); }
   else display.setTextColor(WHITE);
@@ -2033,10 +2026,7 @@ static void drawHome(const EngineStatus &st) {
   drawTitle("INJECTOR PRO", st);
   uiPrintf(0, 12, "%s", outputsReady() ? "OUTPUTS: ARMED" : "OUTPUTS: LOCKED");
   uiPrintf(0, 22, "OK:MENU  P+/P-:PUMP");
-  char s[28];
-  sensorLine(st, s, sizeof(s));
-  if (s[0]) { uiPrintf(0, 32, "%s", s); uiPrintf(0, 42, "HOLD OK 10s: PHONE"); }
-  else uiPrintf(0, 32, "HOLD OK 10s: PHONE");
+  uiPrintf(0, 32, "HOLD OK 10s: PHONE");
   if (!outputsReady()) drawFooter("NXT+PRV 3s: PIN TEST");
 }
 
@@ -2132,14 +2122,14 @@ static void drawFlowResult(const EngineStatus &st) {
   drawFooter(f);
 }
 
-static void drawPressureEdit(const char *title, int16_t value, const EngineStatus &st, bool live) {
+static void drawPressureEdit(const char *title, int16_t value, const EngineStatus &st) {
   drawTitle(title, st);
   char v[12];
   snprintf(v, sizeof(v), "%d.%02d", value / 100, value % 100);
   drawBig(0, 24, v);
   uiPrintf(72, 32, "bar");
-  uiPrintf(0, 46, "%s", live ? "LIVE SENSOR" : "SET FROM GAUGE");
-  drawFooter(live ? "OK: CAPTURE" : "NXT/PRV:SET OK:NEXT");
+  uiPrintf(0, 46, "SET FROM GAUGE");
+  drawFooter("NXT/PRV:SET OK:NEXT");
 }
 
 static void drawLeakWait(const EngineStatus &st) {
@@ -2177,10 +2167,7 @@ static void drawRun(const EngineStatus &st) {
       char inj[5];
       for (uint8_t i = 0; i < 4; ++i) inj[i] = ((st.mask >> i) & 1) ? (char)('1' + i) : '-';
       inj[4] = 0;
-      char s[28];
-      sensorLine(st, s, sizeof(s));
       if (st.pumpApplied == 0) uiPrintf(0, 42, "! PUMP IS OFF !");
-      else if (s[0]) uiPrintf(0, 42, "%s", s);
       else uiPrintf(0, 42, "INJ %s", inj);
     }
     drawFooter("BACK:STOP P+/P-:PUMP");
@@ -2267,9 +2254,9 @@ static void drawScreen(const EngineStatus &st) {
     case SCREEN_QUICK: drawQuick(st); break;
     case SCREEN_FLOW_VALUES: drawFlowValues(st); break;
     case SCREEN_FLOW_RESULT: drawFlowResult(st); break;
-    case SCREEN_LEAK_P1: drawPressureEdit("LEAK: P1", pressureP1, st, INJPRO_HAS_PRESSURE_SENSOR); break;
+    case SCREEN_LEAK_P1: drawPressureEdit("LEAK: P1", pressureP1, st); break;
     case SCREEN_LEAK_WAIT: drawLeakWait(st); break;
-    case SCREEN_LEAK_P2: drawPressureEdit("LEAK: P2", pressureP2, st, INJPRO_HAS_PRESSURE_SENSOR); break;
+    case SCREEN_LEAK_P2: drawPressureEdit("LEAK: P2", pressureP2, st); break;
     case SCREEN_LEAK_RESULT: drawLeakResult(st); break;
     case SCREEN_RUN: drawRun(st); break;
     case SCREEN_PHONE: drawPhone(st); break;
@@ -2502,11 +2489,7 @@ static void handleUiInput(const EngineStatus &st) {
       if (ok || back) screen = SCREEN_MODE;
       break;
     case SCREEN_LEAK_P1:
-#if INJPRO_HAS_PRESSURE_SENSOR
-      if (!isnan(st.pressureBar)) pressureP1 = (int16_t)lroundf(st.pressureBar * 100.0f);
-#else
       if (dir) pressureP1 = (int16_t)clampL((long)pressureP1 + dir * 5L * mul, 0, 1000);
-#endif
       if (ok) {
         engineRequestPump(0, false);
         uiPumpTarget = 0;
@@ -2524,11 +2507,7 @@ static void handleUiInput(const EngineStatus &st) {
       break;
     }
     case SCREEN_LEAK_P2:
-#if INJPRO_HAS_PRESSURE_SENSOR
-      if (!isnan(st.pressureBar)) pressureP2 = (int16_t)lroundf(st.pressureBar * 100.0f);
-#else
       if (dir) pressureP2 = (int16_t)clampL((long)pressureP2 + dir * 5L * mul, 0, 1000);
-#endif
       if (ok) finishLocalLeak();
       if (back) screen = SCREEN_MODE;
       break;
@@ -2629,12 +2608,6 @@ void setup() {
   analogSetPinAttenuation(PIN_RESISTANCE, ADC_6db);
 
   nextK.begin(); prevK.begin(); okK.begin(); backK.begin(); pumpUpK.begin(); pumpDnK.begin();
-#if INJPRO_HAS_ESTOP_INPUT
-  pinMode(PIN_ESTOP, INPUT);       // input-only pin: external pull-up required
-#endif
-#if INJPRO_HAS_LEVEL_SWITCH
-  pinMode(PIN_LEVEL, INPUT);       // input-only pin: external pull-up required
-#endif
 
   displayOk = initDisplay();
   // Phone API remains available if the OLED is not connected.
