@@ -261,8 +261,10 @@ struct EngineStatus {
 struct EngineMailbox {
   bool start, stop, ack, pumpSet, pumpPhone, smart, flow;
   bool resistanceStart, resistanceCancel, resistancePhone;
+  bool liveSet;
   EventCode stopWhy;
-  uint8_t pumpPct;
+  uint8_t pumpPct, liveMask, livePumpPct;
+  uint16_t liveRpm, livePulseUs;
   ProgramData program;
 };
 
@@ -999,18 +1001,22 @@ static inline bool heartbeatFresh(uint32_t nowMs) {
 
 static void engineHandleMailbox(uint64_t nowUs) {
   bool doStart, doStop, doAck, doPump, pumpPhone, smart, flow;
-  bool doResistanceStart, doResistanceCancel, resistancePhone;
+  bool doResistanceStart, doResistanceCancel, resistancePhone, doLive;
   EventCode stopWhy;
-  uint8_t pumpPct;
+  uint8_t pumpPct, liveMask, livePumpPct;
+  uint16_t liveRpm, livePulseUs;
   portENTER_CRITICAL(&engMux);
   doStart = mb.start; doStop = mb.stop; doAck = mb.ack; doPump = mb.pumpSet;
   pumpPhone = mb.pumpPhone; smart = mb.smart; flow = mb.flow;
   doResistanceStart = mb.resistanceStart;
   doResistanceCancel = mb.resistanceCancel;
   resistancePhone = mb.resistancePhone;
+  doLive = mb.liveSet;
+  liveRpm = mb.liveRpm; livePulseUs = mb.livePulseUs;
+  liveMask = mb.liveMask; livePumpPct = mb.livePumpPct;
   stopWhy = mb.stopWhy; pumpPct = mb.pumpPct;
   if (doStart) memcpy(&prog, &mb.program, sizeof(prog));
-  mb.start = mb.stop = mb.ack = mb.pumpSet = false;
+  mb.start = mb.stop = mb.ack = mb.pumpSet = mb.liveSet = false;
   mb.resistanceStart = mb.resistanceCancel = false;
   portEXIT_CRITICAL(&engMux);
 
@@ -1061,6 +1067,34 @@ static void engineHandleMailbox(uint64_t nowUs) {
     } else {
       pumpTarget = pumpPct;
       pumpFromPhone = pumpPhone && pumpPct > 0;
+    }
+  }
+
+  // Live control stays inside the engine task. Rebuild only the current
+  // injector stage after validating the requested channels against the
+  // latest completed resistance test.
+  if (doLive && eState == RUN_ACTIVE && eSmart && !resistanceBusy &&
+      eStage < prog.stageCount && prog.stages[eStage].type == STAGE_INJECT &&
+      liveRpm >= MIN_RPM && liveRpm <= MAX_RPM &&
+      livePulseUs >= MIN_PULSE_US && livePulseUs <= MAX_PULSE_US &&
+      liveMask > 0 && liveMask <= 0x0F &&
+      (liveMask & (uint8_t)~resistancePassMask) == 0 &&
+      livePumpPct <= PUMP_MAX_PCT && outputsReady()) {
+    ProgramStage trial = prog.stages[eStage];
+    trial.rpm = liveRpm;
+    trial.pulseUs = livePulseUs;
+    trial.mask = liveMask;
+    StagePlan livePlan;
+    if (planStage(trial, livePlan)) {
+      prog.stages[eStage] = trial;
+      beginStage(eStage, esp_timer_get_time());
+      if (pumpHoldLock || eState == RUN_FAULT) {
+        pumpTarget = 0;
+        pumpFromPhone = false;
+      } else {
+        pumpTarget = livePumpPct;
+        pumpFromPhone = livePumpPct > 0;
+      }
     }
   }
 }
@@ -1296,6 +1330,16 @@ static void engineRequestResistanceStart(bool phoneOwned) {
 static void engineRequestResistanceCancel() {
   portENTER_CRITICAL(&engMux);
   mb.resistanceCancel = true;
+  portEXIT_CRITICAL(&engMux);
+}
+
+static void engineRequestLive(uint16_t rpm, uint16_t pulseUs, uint8_t mask, uint8_t pumpPct) {
+  portENTER_CRITICAL(&engMux);
+  mb.liveRpm = rpm;
+  mb.livePulseUs = pulseUs;
+  mb.liveMask = mask;
+  mb.livePumpPct = pumpPct;
+  mb.liveSet = true;
   portEXIT_CRITICAL(&engMux);
 }
 
@@ -1750,7 +1794,12 @@ static void handleStart() {
   ProgramData p;
   bool flow = false;
   if (mode == "normal") {
-    if (!loadProgramSlot(0, p)) p = makeNormalProgram();
+    long slot = 0;
+    if (!parseArg("program_id", 0, 3, slot, true, 0)) { jsonError(422, "ARG_INVALID", "program_id"); return; }
+    if (!loadProgramSlot((uint8_t)slot, p)) {
+      if (slot == 0) p = makeNormalProgram();
+      else { jsonError(404, "PROGRAM_NOT_FOUND"); return; }
+    }
   } else if (mode == "manual") {
     long rpm, pulse, mask, count, dur = 0;
     if (!needArg("rpm", MIN_RPM, MAX_RPM, rpm)) return;
@@ -1806,6 +1855,39 @@ static void handlePump() {
   if (pct > 0 && (st.estop || st.levelLow || st.state == RUN_FAULT)) { jsonError(423, "PUMP_BLOCKED"); return; }
   engineRequestPump((uint8_t)pct, true);
   sendJson(200, String("{\"ok\":true,\"target\":") + numU(pct) + "}");
+}
+
+static void handleLive() {
+  if (!requirePhone(true)) return;
+  const EngineStatus st = engineSnapshot();
+  if (st.state != RUN_ACTIVE || !st.smart || st.waitStage || st.rpm == 0 ||
+      !outputsReady() || st.resistanceBusy) {
+    jsonError(409, "NO_ACTIVE_INJECTOR_STAGE");
+    return;
+  }
+  long rpm, pulse, pump, mask;
+  if (!needArg("rpm", MIN_RPM, MAX_RPM, rpm)) return;
+  if (!needArg("pulse_us", MIN_PULSE_US, MAX_PULSE_US, pulse)) return;
+  if (!needArg("pump_pwm", 0, PUMP_MAX_PCT, pump)) return;
+  if (!needArg("mask", 1, 15, mask)) return;
+  if (((uint8_t)mask & (uint8_t)~st.resistancePassMask) != 0) {
+    jsonError(423, "INJECTOR_NOT_PASSED");
+    return;
+  }
+  ProgramStage trial;
+  memset(&trial, 0, sizeof(trial));
+  trial.type = STAGE_INJECT;
+  trial.mask = (uint8_t)mask;
+  trial.rpm = (uint16_t)rpm;
+  trial.pulseUs = (uint16_t)pulse;
+  trial.durationMs = st.remainingMs < 1000 ? 1000 : st.remainingMs;
+  StagePlan plan;
+  if (!planStage(trial, plan)) {
+    jsonError(422, "LIVE_PARAMETERS_INVALID");
+    return;
+  }
+  engineRequestLive((uint16_t)rpm, (uint16_t)pulse, (uint8_t)mask, (uint8_t)pump);
+  sendJson(200, "{\"ok\":true,\"accepted\":true,\"state\":\"LIVE_UPDATED\"}");
 }
 
 static void handleProgramUpload() {
@@ -1893,6 +1975,7 @@ static void setupNetwork() {
   server.on("/api/pair", HTTP_POST, handlePair);
   server.on("/api/heartbeat", HTTP_POST, handleHeartbeat);
   server.on("/api/start", HTTP_POST, handleStart);
+  server.on("/api/live", HTTP_POST, handleLive);
   server.on("/api/resistance", HTTP_GET, handleResistanceGet);
   server.on("/api/resistance/start", HTTP_POST, handleResistanceStart);
   server.on("/api/stop", HTTP_POST, handleStop);
