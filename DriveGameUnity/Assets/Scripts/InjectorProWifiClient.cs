@@ -120,7 +120,8 @@ public sealed class InjectorProWifiClient : MonoBehaviour
 
     private IEnumerator LiveUpdateLoop()
     {
-        var wait = new WaitForSecondsRealtime(Mathf.Max(0.05f, liveIntervalMs / 1000f));
+        float interval = Mathf.Max(0.05f, liveIntervalMs / 1000f);
+        float nextSendAt = Time.realtimeSinceStartup;
         while (HardwareSessionActive && !stopping)
         {
             WWWForm form = new WWWForm();
@@ -142,7 +143,11 @@ public sealed class InjectorProWifiClient : MonoBehaviour
                 else
                     SetStatus("Live link issue: " + request.responseCode + " " + request.error);
             }
-            yield return wait;
+            nextSendAt += interval;
+            float now = Time.realtimeSinceStartup;
+            if (nextSendAt < now) nextSendAt = now + interval;
+            float delay = nextSendAt - now;
+            if (delay > 0f) yield return new WaitForSecondsRealtime(delay);
         }
     }
 
