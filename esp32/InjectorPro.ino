@@ -325,7 +325,7 @@ struct Key {
 enum Screen : uint8_t {
   SCREEN_HOME, SCREEN_MENU, SCREEN_MODE, SCREEN_NORMAL, SCREEN_MANUAL, SCREEN_QUICK,
   SCREEN_FLOW_VALUES, SCREEN_FLOW_RESULT, SCREEN_LEAK_P1, SCREEN_LEAK_WAIT, SCREEN_LEAK_P2,
-  SCREEN_LEAK_RESULT, SCREEN_RUN, SCREEN_PHONE, SCREEN_ERROR, SCREEN_PIN_TEST
+  SCREEN_LEAK_RESULT, SCREEN_RUN, SCREEN_PHONE, SCREEN_ERROR, SCREEN_PIN_TEST, SCREEN_RESISTANCE
 };
 
 struct ManualSettings { uint16_t rpm, pulseUs, durationSec, count; uint8_t mask; };
@@ -1617,6 +1617,61 @@ static bool parseStageCsv(const String &csv, ProgramStage &s) {
   return true;
 }
 
+static const char *resistanceStatusName(uint8_t status) {
+  switch (status) {
+    case RESISTANCE_OK: return "OK";
+    case RESISTANCE_BAD: return "BAD";
+    case RESISTANCE_OPEN: return "OPEN";
+    case RESISTANCE_SHORT: return "SHORT";
+    default: return "NOT_TESTED";
+  }
+}
+
+static String resistanceJson(const EngineStatus &st) {
+  String j;
+  j.reserve(560);
+  j += "{\"ok\":true";
+  j += String(",\"busy\":") + (st.resistanceBusy ? "true" : "false");
+  j += String(",\"done\":") + (st.resistanceDone ? "true" : "false");
+  j += String(",\"all_ok\":") + (st.resistanceAllOk ? "true" : "false");
+  j += ",\"active_injector\":" + numU(st.resistanceBusy ? (unsigned long)st.resistanceChannel + 1UL : 0UL);
+  j += ",\"live_tenths\":" + numU(st.resistanceLiveTenths);
+  j += ",\"pass_mask\":" + numU(st.resistancePassMask);
+  j += ",\"min_ohm\":9.0,\"max_ohm\":17.0,\"results\":[";
+  for (uint8_t i = 0; i < 4; ++i) {
+    if (i) j += ",";
+    j += "{\"injector\":" + numU(i + 1);
+    j += ",\"tenths\":" + numU(st.resistanceTenths[i]);
+    j += ",\"ohms\":";
+    if (st.resistanceStatus[i] == RESISTANCE_NOT_TESTED ||
+        st.resistanceStatus[i] == RESISTANCE_OPEN ||
+        st.resistanceTenths[i] == 65535) j += "null";
+    else j += jf(st.resistanceTenths[i] / 10.0f, 1);
+    j += ",\"status\":\"";
+    j += resistanceStatusName(st.resistanceStatus[i]);
+    j += "\"}";
+  }
+  j += "]}";
+  return j;
+}
+
+static void handleResistanceGet() {
+  if (!requirePhone(false)) return;
+  sendJson(200, resistanceJson(engineSnapshot()));
+}
+
+static void handleResistanceStart() {
+  if (!requirePhone(true)) return;
+  const EngineStatus st = engineSnapshot();
+  if (st.resistanceBusy || st.state == RUN_ACTIVE || st.state == RUN_FAULT ||
+      st.pumpApplied > 0 || st.pumpTarget > 0 || st.railOn) {
+    jsonError(409, "DEVICE_BUSY");
+    return;
+  }
+  engineRequestResistanceStart(true);
+  sendJson(200, "{\"ok\":true,\"accepted\":true,\"state\":\"MEASURING\"}");
+}
+
 static void handleHealth() {
   const EngineStatus st = engineSnapshot();
   String j;
@@ -1838,6 +1893,8 @@ static void setupNetwork() {
   server.on("/api/pair", HTTP_POST, handlePair);
   server.on("/api/heartbeat", HTTP_POST, handleHeartbeat);
   server.on("/api/start", HTTP_POST, handleStart);
+  server.on("/api/resistance", HTTP_GET, handleResistanceGet);
+  server.on("/api/resistance/start", HTTP_POST, handleResistanceStart);
   server.on("/api/stop", HTTP_POST, handleStop);
   server.on("/api/pump", HTTP_POST, handlePump);
   server.on("/api/program", HTTP_POST, handleProgramUpload);
@@ -1858,9 +1915,9 @@ static bool displayOk = false;
 static Key nextK(PIN_NEXT), prevK(PIN_PREV), okK(PIN_OK), backK(PIN_BACK), pumpUpK(PIN_PUMP_UP), pumpDnK(PIN_PUMP_DN);
 
 
-static constexpr uint8_t MODE_COUNT = 5;
-static const char *const MODE_NAMES[MODE_COUNT] = {"NORMAL WASH", "MANUAL WASH", "FLOW TEST", "LEAK TEST", "QUICK TEST"};
-static const char *const ACTION_LABELS[MODE_COUNT] = {"VIEW STEPS", "EDIT", "ENTER VOLUMES", "LAST RESULT", "PRESET"};
+static constexpr uint8_t MODE_COUNT = 6;
+static const char *const MODE_NAMES[MODE_COUNT] = {"NORMAL WASH", "MANUAL WASH", "FLOW TEST", "LEAK TEST", "QUICK TEST", "RESISTANCE CHECK"};
+static const char *const ACTION_LABELS[MODE_COUNT] = {"VIEW STEPS", "EDIT", "ENTER VOLUMES", "LAST RESULT", "PRESET", "MEASURE"};
 
 
 static Screen screen = SCREEN_HOME;
@@ -2163,6 +2220,34 @@ static void drawPinTest(const EngineStatus &st) {
   drawFooter("NXT/PRV:PIN OK:TOGGLE");
 }
 
+static void drawResistance(const EngineStatus &st) {
+  drawTitle("RESISTANCE", st);
+  if (st.resistanceBusy) {
+    uiPrintf(0, 13, "TESTING INJECTOR %u/4", (unsigned)(st.resistanceChannel + 1));
+    if (st.resistanceLiveTenths == 65535) uiPrintf(0, 27, "LIVE: OPEN");
+    else uiPrintf(0, 27, "LIVE: %u.%u OHM",
+                  (unsigned)(st.resistanceLiveTenths / 10),
+                  (unsigned)(st.resistanceLiveTenths % 10));
+    uiPrintf(0, 42, "RAIL RELAY: OFF");
+    drawFooter("BACK: ABORT");
+    return;
+  }
+  for (uint8_t i = 0; i < 4; ++i) {
+    const char *state = resistanceStatusName(st.resistanceStatus[i]);
+    if (st.resistanceStatus[i] == RESISTANCE_NOT_TESTED) {
+      uiPrintf(0, 12 + i * 10, "INJ%u: --.-  NOT TESTED", (unsigned)(i + 1));
+    } else if (st.resistanceStatus[i] == RESISTANCE_OPEN) {
+      uiPrintf(0, 12 + i * 10, "INJ%u: OPEN", (unsigned)(i + 1));
+    } else {
+      uiPrintf(0, 12 + i * 10, "INJ%u: %u.%u OHM %s",
+               (unsigned)(i + 1),
+               (unsigned)(st.resistanceTenths[i] / 10),
+               (unsigned)(st.resistanceTenths[i] % 10), state);
+    }
+  }
+  drawFooter(st.resistanceDone ? (st.resistanceAllOk ? "ALL INJECTORS OK" : "BAD INJECTORS LOCKED") : "OK/BACK: RETURN");
+}
+
 static void drawToast() {
   if ((int32_t)(millis() - toastUntil) >= 0 || toastText[0] == 0) return;
   display.fillRect(0, 54, 128, 10, WHITE);
@@ -2189,6 +2274,7 @@ static void drawScreen(const EngineStatus &st) {
     case SCREEN_PHONE: drawPhone(st); break;
     case SCREEN_ERROR: drawError(st); break;
     case SCREEN_PIN_TEST: drawPinTest(st); break;
+    case SCREEN_RESISTANCE: drawResistance(st); break;
   }
 }
 
@@ -2232,6 +2318,18 @@ static void startLocalLeak() {
 
 static void requestLocalStart(uint8_t mode) {
   if (mode == 3) { startLocalLeak(); return; }
+  if (mode == 5) {
+    const EngineStatus st = engineSnapshot();
+    if (st.state == RUN_ACTIVE || st.state == RUN_FAULT || st.resistanceBusy ||
+        st.pumpApplied > 0 || st.pumpTarget > 0 || st.railOn) {
+      showError("DEVICE_BUSY");
+      return;
+    }
+    engineRequestResistanceStart(false);
+    screen = SCREEN_RESISTANCE;
+    forceRender = true;
+    return;
+  }
   ProgramData p;
   bool flow = false;
   switch (mode) {
@@ -2279,7 +2377,9 @@ static void onModeAction(const EngineStatus &st) {
     case 3:
       if (leakResultValid) screen = SCREEN_LEAK_RESULT; else setToast("NO RESULT YET");
       break;
-    default: screen = SCREEN_QUICK; break;
+    case 4: screen = SCREEN_QUICK; break;
+    case 5: screen = SCREEN_RESISTANCE; break;
+    default: screen = SCREEN_MODE; break;
   }
 }
 
@@ -2454,6 +2554,11 @@ static void handleUiInput(const EngineStatus &st) {
       }
       if (back) { allTestPinsLow(); screen = SCREEN_HOME; }
       break;
+    case SCREEN_RESISTANCE:
+      if (back && st.resistanceBusy) engineRequestStop(EV_STOPPED_USER);
+      else if ((back || ok) && !st.resistanceBusy)
+        screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
+      break;
   }
 }
 
@@ -2534,6 +2639,7 @@ void setup() {
 
   Serial.begin(115200);
   delay(50);
+  analogSetPinAttenuation(PIN_RESISTANCE, ADC_6db);
   Serial.printf("\nInjectorPro %s  outputs=%s\n", FW_VERSION, outputsReady() ? "ARMED" : "LOCKED");
 
   nextK.begin(); prevK.begin(); okK.begin(); backK.begin(); pumpUpK.begin(); pumpDnK.begin();
