@@ -51,8 +51,14 @@ private data class UiStage(
     val seconds: Int,
     val pumpPct: Int = 50,
     val mask: Int = 15,
-    val type: Int = 2, // 1=pump-only, 2=injector pulse, 3=wait
+    val type: Int = 2, // 2=injector pulse, 3=wait
     val pulseCount: Int = 0 // 0=continuous until stage duration
+)
+
+private data class UiResistance(
+    val injector: Int,
+    val ohms: String,
+    val status: String
 )
 
 private enum class Mode(val key: String, val title: String, val description: String) {
@@ -354,6 +360,15 @@ private fun InjectorRoot() {
     var manualSeconds by remember { mutableStateOf("60") }
     var manualPump by remember { mutableStateOf("50") }
     val flowVolumes = remember { mutableStateListOf("0.0", "0.0", "0.0", "0.0") }
+    var resistanceBusy by remember { mutableStateOf(false) }
+    var resistanceDone by remember { mutableStateOf(false) }
+    var resistanceAllOk by remember { mutableStateOf(false) }
+    var resistanceActiveInjector by remember { mutableIntStateOf(0) }
+    var resistanceLiveTenths by remember { mutableIntStateOf(0) }
+    var resistancePassMask by remember { mutableIntStateOf(0) }
+    var resistanceRows by remember {
+        mutableStateOf(List(4) { UiResistance(it + 1, "—", "تست نشده") })
+    }
     var leakP1 by remember { mutableStateOf("5.00") }
     var leakP2 by remember { mutableStateOf("5.00") }
     var leakTimer by remember { mutableStateOf(false) }
@@ -372,12 +387,71 @@ private fun InjectorRoot() {
         }
     }
 
+    fun refreshResistance() {
+        if (!connected || !phoneModeEnabled) {
+            message = "ابتدا دستگاه را متصل کن و Phone Mode را فعال کن."
+            return
+        }
+        api.get("/api/resistance") { ok, response ->
+            if (!ok) {
+                message = "دریافت نتیجه تست مقاومت ناموفق بود: " + response
+            } else {
+                try {
+                    val objectStart = response.indexOf('{')
+                    val json = JSONObject(response.substring(objectStart))
+                    resistanceBusy = json.optBoolean("busy", false)
+                    resistanceDone = json.optBoolean("done", false)
+                    resistanceAllOk = json.optBoolean("all_ok", false)
+                    resistanceActiveInjector = json.optInt("active_injector", 0)
+                    resistanceLiveTenths = json.optInt("live_tenths", 0)
+                    resistancePassMask = json.optInt("pass_mask", 0)
+                    val results = json.optJSONArray("results")
+                    if (results != null) {
+                        val rows = (0 until results.length()).map { index ->
+                            val item = results.getJSONObject(index)
+                            val status = when (item.optString("status", "NOT_TESTED")) {
+                                "OK" -> "سالم"
+                                "BAD" -> "خارج از محدوده"
+                                "OPEN" -> "مدار باز"
+                                "SHORT" -> "اتصال کوتاه"
+                                else -> "تست نشده"
+                            }
+                            val ohms = if (item.isNull("ohms")) "—"
+                                else String.format(Locale.US, "%.1f Ω", item.optDouble("ohms"))
+                            UiResistance(item.optInt("injector", index + 1), ohms, status)
+                        }
+                        resistanceRows = rows
+                    }
+                    message = when {
+                        resistanceBusy -> "تست مقاومت در حال انجام است."
+                        resistanceDone && resistanceAllOk -> "هر چهار انژکتور در محدوده مجاز هستند."
+                        resistanceDone -> "تست تمام شد؛ انژکتورهای مردود در برنامه‌ها قفل می‌مانند."
+                        else -> "برای شروع، تست مقاومت را اجرا کن."
+                    }
+                } catch (e: Exception) {
+                    message = "پاسخ مقاومت قابل خواندن نیست: " + (e.message ?: response)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(tab, connected, phoneModeEnabled, resistanceBusy) {
+        if (tab == 5 && connected && phoneModeEnabled) {
+            refreshResistance()
+            while (resistanceBusy && tab == 5 && connected && phoneModeEnabled) {
+                delay(300)
+                refreshResistance()
+            }
+        }
+    }
+
     val pageTitle = when (tab) {
         0 -> "INJECTOR PRO"
         1 -> selectedMode.title
         2 -> "برنامه‌ساز"
         3 -> "اتصال دستگاه"
-        else -> "کنترل زنده"
+        4 -> "کنترل زنده"
+        else -> "تست مقاومت انژکتورها"
     }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -402,6 +476,7 @@ private fun InjectorRoot() {
                     NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("≡") }, label = { Text("برنامه‌ساز") })
                     NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁") }, label = { Text("دستگاه") })
                     NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("◉") }, label = { Text("کنترل زنده") })
+                    NavigationBarItem(selected = tab == 5, onClick = { tab = 5 }, icon = { Text("Ω") }, label = { Text("مقاومت") })
                 }
             }
         ) { padding ->
@@ -602,7 +677,7 @@ private fun InjectorRoot() {
                         }
                     }
                 )
-                else -> LiveControlScreen(
+                4 -> LiveControlScreen(
                     connected = connected,
                     phoneModeEnabled = phoneModeEnabled,
                     onApply = { rpm, pulse, pump, mask ->
@@ -612,6 +687,37 @@ private fun InjectorRoot() {
                         }
                     },
                     message = message
+                )
+                else -> ResistanceScreen(
+                    connected = connected,
+                    phoneModeEnabled = phoneModeEnabled,
+                    busy = resistanceBusy,
+                    done = resistanceDone,
+                    allOk = resistanceAllOk,
+                    activeInjector = resistanceActiveInjector,
+                    liveTenths = resistanceLiveTenths,
+                    passMask = resistancePassMask,
+                    rows = resistanceRows,
+                    message = message,
+                    onRefresh = { refreshResistance() },
+                    onStart = {
+                        if (!connected || !phoneModeEnabled) {
+                            message = "ابتدا اتصال دستگاه و Phone Mode را فعال کن."
+                        } else {
+                            api.post("/api/resistance/start", emptyMap()) { ok, response ->
+                                message = if (ok) {
+                                    resistanceBusy = true
+                                    resistanceDone = false
+                                    "فرمان تست مقاومت پذیرفته شد."
+                                } else "شروع تست مقاومت رد شد: " + response
+                            }
+                        }
+                    },
+                    onCancel = {
+                        api.stop { ok, response ->
+                            message = if (ok) "درخواست لغو تست ارسال شد." else "لغو تست ناموفق بود: " + response
+                        }
+                    }
                 )
             }
             }
@@ -905,6 +1011,87 @@ private fun ProgramEditor(
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ذخیره روی گوشی") }
         Button(onClick = onUpload, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("ارسال برنامه به ESP32") }
         Button(onClick = onRun, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) { Text("اجرای همین برنامه") }
+        Text(message, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun ResistanceScreen(
+    connected: Boolean,
+    phoneModeEnabled: Boolean,
+    busy: Boolean,
+    done: Boolean,
+    allOk: Boolean,
+    activeInjector: Int,
+    liveTenths: Int,
+    passMask: Int,
+    rows: List<UiResistance>,
+    message: String,
+    onRefresh: () -> Unit,
+    onStart: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("تست مقاومت چهار انژکتور", style = MaterialTheme.typography.titleLarge)
+                Text("روش نسخه ۵: اندازه‌گیری جداگانه هر کانال، بدون فعال‌کردن ریل مثبت انژکتورها.")
+                Text("محدوده سالم: ۹ تا ۱۷ اهم", color = MaterialTheme.colorScheme.primary)
+                Text("در زمان تست، رله ریل باید خاموش باشد و مدار ADC مطابق نقشه ۱۰۰ اهم / ۳٫۳ ولت بسته شده باشد.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+        if (busy) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("در حال اندازه‌گیری انژکتور " + activeInjector + " از ۴")
+                    if (liveTenths == 65535) Text("مقدار زنده: مدار باز")
+                    else Text("مقدار زنده: " + String.format(Locale.US, "%.1f Ω", liveTenths / 10.0))
+                    LinearProgressIndicator(progress = { (activeInjector.coerceIn(0, 4) / 4f) }, modifier = Modifier.fillMaxWidth())
+                    Button(onClick = onCancel, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                        Text("لغو تست")
+                    }
+                }
+            }
+        }
+        rows.forEach { row ->
+            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("انژکتور " + row.injector, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(row.ohms, style = MaterialTheme.typography.titleMedium)
+                        Text(row.status, color = when (row.status) {
+                            "سالم" -> MaterialTheme.colorScheme.primary
+                            "تست نشده" -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.error
+                        }, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        if (done) {
+            Text(
+                if (allOk) "هر چهار انژکتور سالم هستند."
+                else "تست کامل شد؛ فقط کانال‌های تأییدشده مجاز به پالس‌گرفتن هستند.",
+                color = if (allOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+            )
+            Text("ماسک کانال‌های سالم: " + passMask, style = MaterialTheme.typography.bodySmall)
+        }
+        Button(
+            onClick = onStart,
+            enabled = connected && phoneModeEnabled && !busy,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp)
+        ) { Text(if (done) "تکرار تست مقاومت" else "شروع تست مقاومت") }
+        OutlinedButton(onClick = onRefresh, enabled = connected && phoneModeEnabled && !busy, modifier = Modifier.fillMaxWidth()) {
+            Text("به‌روزرسانی نتایج")
+        }
+        if (!connected || !phoneModeEnabled) {
+            Text("برای کنترل این بخش، ابتدا به INJECTOR-PRO وصل شو و Phone Mode را فعال کن.")
+        }
         Text(message, style = MaterialTheme.typography.bodySmall)
     }
 }
