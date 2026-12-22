@@ -1,0 +1,42 @@
+name: Drive Game Android APK
+
+on:
+  push:
+    branches:
+      - drive-game-unity
+    paths:
+      - 'DriveGameUnity/**'
+      - '.github/workflows/drive-game-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build standalone Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with Unity 2022.3 LTS
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          projectPath: DriveGameUnity
+          unityVersion: 2022.3.62f1
+          targetPlatform: Android
+          buildMethod: DriveGameAndroidBuilder.BuildAndroid
+          buildsPath: build-output
+          customParameters: -quit -batchmode -nographics
+          allowDirtyBuild: true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: INJECTOR-PRO-DRIVE-GAME-APK
+          path: DriveGameUnity/Build/INJECTOR_PRO_DRIVE_GAME.apk
+          if-no-files-found: error
+          retention-days: 14
