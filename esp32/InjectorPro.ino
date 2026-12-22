@@ -1795,7 +1795,9 @@ static void handleStart() {
   engineRequestStart(p, true, flow);
   activePhoneMode = mode;
   uiOnRemoteStart();
-  sendJson(200, String("{\"ok\":true,\"state\":\"RUNNING\",\"mode\":\"") + mode + "\"}");
+  sendJson(200, String("{\"ok\":true,\"accepted\":true,\"state\":\"") +
+           (programNeedsPower(p) ? "RESISTANCE_CHECK" : "RUNNING") +
+           String("\",\"mode\":\"") + mode + "\"}");
 }
 
 static void handleStop() {      // deliberately open: stopping can never be harmful
