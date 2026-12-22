@@ -201,7 +201,7 @@ enum RunState : uint8_t { RUN_IDLE, RUN_ACTIVE, RUN_WAIT_VOLUME, RUN_FINISHED, R
 enum EventCode : uint8_t {
   EV_NONE, EV_STOPPED_USER, EV_STOPPED_REMOTE, EV_COMPLETE, EV_PHONE_TIMEOUT, EV_ESTOP,
   EV_LEVEL_LOW, EV_UI_STALL, EV_SUPPLY_RANGE, EV_RMT_ERROR, EV_PUMP_TIMEOUT,
-  EV_PUMP_PHONE_LOST, EV_OUTPUTS_LOCKED
+  EV_PUMP_PHONE_LOST, EV_OUTPUTS_LOCKED, EV_RESISTANCE_BLOCKED
 };
 
 enum ResistanceCode : uint8_t {
@@ -519,6 +519,7 @@ static const char *eventName(EventCode e) {
     case EV_PUMP_TIMEOUT: return "PUMP_TIMEOUT";
     case EV_PUMP_PHONE_LOST: return "PUMP_PHONE_LOST";
     case EV_OUTPUTS_LOCKED: return "OUTPUTS_LOCKED";
+    case EV_RESISTANCE_BLOCKED: return "RESISTANCE_BLOCKED";
   }
   return "UNKNOWN";
 }
@@ -768,7 +769,7 @@ static void resistanceStartInternal(bool phoneOwned) {
 }
 
 static void resistanceAdvance() {
-  digitalWrite(INJ_PINS[resistanceChannel], LOW);
+  resistanceAllPinsLow();
   ++resistanceChannel;
   if (resistanceChannel >= 4) {
     resistanceFinish(true);
@@ -804,16 +805,7 @@ static void resistanceTick(uint32_t nowMs) {
     if (resistanceSampleCount < 255U) ++resistanceSampleCount;
     resistanceSampleAt = nowMs;
 
-    // V5 short-circuit fast path: a near-zero reading persisting past 60 ms
-    // is classified immediately so the channel is not held energized longer.
-    if (resistanceLiveTenths < 10 &&
-        (uint32_t)(nowMs - resistanceChannelAt) > 60U) {
-      resistanceTenths[resistanceChannel] = resistanceLiveTenths;
-      resistanceStatus[resistanceChannel] = RESISTANCE_SHORT;
-      resistanceAdvance();
-      return;
     }
-  }
 
   if ((uint32_t)(nowMs - resistanceChannelAt) >= RES_DWELL_MS) {
     digitalWrite(INJ_PINS[resistanceChannel], LOW);
@@ -1007,9 +999,12 @@ static void engineHandleMailbox(uint64_t nowUs) {
   if (doAck && eState == RUN_FAULT) { eState = RUN_IDLE; eEvent = EV_NONE; }
 
   if (doResistanceCancel && resistanceBusy) resistanceFinish(false);
-  if (doResistanceStart && !doStop && eState != RUN_ACTIVE && eState != RUN_FAULT &&
-      !resistanceBusy && pumpApplied == 0 && pumpTarget == 0 && !railOn) {
-    resistanceStartInternal(resistancePhone);
+  if (doResistanceStart && !doStop) {
+    const bool safeToTest = outputsReady() && eState != RUN_ACTIVE &&
+        eState != RUN_FAULT && !resistanceBusy &&
+        pumpApplied == 0 && pumpTarget == 0 && !railOn;
+    if (safeToTest) resistanceStartInternal(resistancePhone);
+    else if (eState != RUN_FAULT) setEvent(EV_RESISTANCE_BLOCKED);
   }
 
   if (doStart && eState != RUN_ACTIVE && eState != RUN_FAULT) {
@@ -1624,6 +1619,7 @@ static void handleResistanceGet() {
 
 static void handleResistanceStart() {
   if (!requirePhone(true)) return;
+  if (!outputsReady()) { jsonError(423, "OUTPUTS_LOCKED"); return; }
   const EngineStatus st = engineSnapshot();
   if (st.resistanceBusy || st.state == RUN_ACTIVE || st.state == RUN_FAULT ||
       st.pumpApplied > 0 || st.pumpTarget > 0 || st.railOn) {
@@ -2307,6 +2303,7 @@ static void startLocalLeak() {
 static void requestLocalStart(uint8_t mode) {
   if (mode == 3) { startLocalLeak(); return; }
   if (mode == 5) {
+    if (!outputsReady()) { showError("OUTPUTS_LOCKED"); return; }
     const EngineStatus st = engineSnapshot();
     if (st.state == RUN_ACTIVE || st.state == RUN_FAULT || st.resistanceBusy ||
         st.pumpApplied > 0 || st.pumpTarget > 0 || st.railOn) {
@@ -2550,6 +2547,7 @@ static const char *toastFor(EventCode e) {
     case EV_PUMP_TIMEOUT: return "PUMP OFF: 20 MIN LIMIT";
     case EV_PUMP_PHONE_LOST: return "PUMP OFF: PHONE LOST";
     case EV_OUTPUTS_LOCKED: return "START REJECTED";
+    case EV_RESISTANCE_BLOCKED: return "RESISTANCE BLOCKED";
     default: return nullptr;
   }
 }
@@ -2605,6 +2603,7 @@ void setup() {
   pinMode(PIN_PUMP, OUTPUT);  digitalWrite(PIN_PUMP, LOW);
   for (uint8_t i = 0; i < 4; ++i) { pinMode(INJ_PINS[i], OUTPUT); digitalWrite(INJ_PINS[i], LOW); }
 
+  pinMode(PIN_RESISTANCE, INPUT);
   analogSetPinAttenuation(PIN_RESISTANCE, ADC_6db);
 
   nextK.begin(); prevK.begin(); okK.begin(); backK.begin(); pumpUpK.begin(); pumpDnK.begin();
