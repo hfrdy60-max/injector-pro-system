@@ -223,7 +223,7 @@ private class InjectorApi {
 
     fun uploadNormal(stages: List<UiStage>, slot: Int = 0, callback: (Boolean, String) -> Unit) {
         val values = linkedMapOf(
-            "schema_version" to "2",
+            "schema_version" to "3",
             "version" to "1",
             "program_id" to slot.coerceIn(0, 3).toString(),
             "stage_count" to stages.size.toString()
@@ -232,10 +232,9 @@ private class InjectorApi {
             val rpm = if (stage.type == 2) stage.rpm else 0
             val pulse = if (stage.type == 2) stage.pulseUs else 0
             val mask = if (stage.type == 2) stage.mask else 0
-            val pump = if (stage.type == 3) 0 else stage.pumpPct
             values["stage" + index] =
                 stage.type.toString() + "," + rpm + "," + pulse + "," +
-                (stage.seconds * 1000) + "," + mask + "," + pump + "," + stage.pulseCount
+                (stage.seconds * 1000) + "," + mask + "," + stage.pulseCount
         }
         post("/api/program", values, callback)
     }
