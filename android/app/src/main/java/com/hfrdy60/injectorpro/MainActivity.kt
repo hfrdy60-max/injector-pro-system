@@ -22,7 +22,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
@@ -51,7 +50,7 @@ class MainActivity : ComponentActivity() {
             error = Color(0xFFFF718A)
         )
         setContent {
-            MaterialTheme(colorScheme = palette, typography = Typography(defaultFontFamily = FontFamily.SansSerif)) {
+            MaterialTheme(colorScheme = palette) {
                 Surface(modifier = Modifier.fillMaxSize(), color = palette.background) { InjectorRoot() }
             }
         }
