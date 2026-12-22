@@ -581,6 +581,11 @@ static uint8_t resistanceSampleCount = 0;
 static uint32_t resistanceStartedAt = 0, resistanceChannelAt = 0;
 static uint32_t resistanceSampleAt = 0, resistanceSampleSumMv = 0;
 
+// A wash request is held in RAM while the automatic resistance check runs.
+static bool pendingWashStart = false, pendingWashSmart = false, pendingWashFlow = false;
+static uint8_t pendingWashMask = 0;
+static void startPendingWash(uint64_t nowUs);
+
 static void setEvent(EventCode e) { eEvent = e; ++eSeq; }
 
 static void setRail(bool on) {
@@ -741,6 +746,11 @@ static void resistanceFinish(bool completed) {
     resistanceDone = false;
     resistanceAllOk = false;
     resistancePassMask = 0;
+    if (pendingWashStart) {
+      pendingWashStart = false;
+      pendingWashMask = 0;
+      setEvent(EV_RESISTANCE_BLOCKED);
+    }
   }
 }
 
@@ -819,6 +829,8 @@ static void resistanceTick(uint32_t nowMs) {
     if (resistanceStatus[resistanceChannel] == RESISTANCE_OK)
       resistancePassMask |= (uint8_t)(1U << resistanceChannel);
     resistanceAdvance();
+    if (!resistanceBusy && resistanceDone && pendingWashStart)
+      startPendingWash(esp_timer_get_time());
   }
 }
 
@@ -923,6 +935,30 @@ static void beginStage(uint8_t idx, uint64_t nowUs) {
   stageEndUs = t0 + pl.requiredUs;
 }
 
+static void startPendingWash(uint64_t nowUs) {
+  if (!pendingWashStart) return;
+  const bool smart = pendingWashSmart;
+  const bool flow = pendingWashFlow;
+  const uint8_t requiredMask = pendingWashMask;
+  pendingWashStart = false;
+  pendingWashMask = 0;
+  if (!resistanceDone || (requiredMask & (uint8_t)~resistancePassMask) != 0) {
+    eState = RUN_IDLE;
+    setEvent(EV_RESISTANCE_BLOCKED);
+    return;
+  }
+  stopInjectors();
+  pulsesTotal = 0;
+  curPlanPulses = 0;
+  eSmart = smart;
+  eFlow = flow;
+  eStage = 0;
+  eState = RUN_ACTIVE;
+  eEvent = EV_NONE;
+  stagePending = false;
+  beginStage(0, nowUs);
+}
+
 static void advanceStage(uint64_t nowUs) {
   ++eStage;
   if (eStage >= prog.stageCount) {
@@ -1009,13 +1045,24 @@ static void engineHandleMailbox(uint64_t nowUs) {
 
   if (doStart && eState != RUN_ACTIVE && eState != RUN_FAULT) {
     const char *why = validateProgram(prog);
+    const bool needsResistance = programNeedsPower(prog);
     const uint8_t requestedInjectors = programInjectorMask(prog);
-    const bool resistanceReady = !programNeedsPower(prog) ||
-        (resistanceDone && requestedInjectors != 0 &&
-         (requestedInjectors & (uint8_t)~resistancePassMask) == 0);
-    if (why || (programNeedsPower(prog) && !outputsReady()) ||
-        !resistanceReady || resistanceBusy) {
-      setEvent(EV_OUTPUTS_LOCKED);
+    const bool safeToTest = outputsReady() && requestedInjectors != 0 &&
+        !resistanceBusy && pumpApplied == 0 && pumpTarget == 0 && !railOn;
+    if (why || (needsResistance && !safeToTest) ||
+        (smart && !heartbeatFresh(millis()))) {
+      setEvent(needsResistance && !safeToTest ? EV_RESISTANCE_BLOCKED : EV_OUTPUTS_LOCKED);
+    } else if (needsResistance) {
+      // Always re-measure immediately before a powered wash; results remain RAM-only.
+      pendingWashStart = true;
+      pendingWashSmart = smart;
+      pendingWashFlow = flow;
+      pendingWashMask = requestedInjectors;
+      eSmart = smart;
+      eFlow = flow;
+      eState = RUN_IDLE;
+      eEvent = EV_NONE;
+      resistanceStartInternal(smart);
     } else {
       stopInjectors();
       pulsesTotal = 0; curPlanPulses = 0;
@@ -1278,9 +1325,6 @@ static const char *startPrecheck(const ProgramData &p, bool smart) {
   if (programNeedsPower(p)) {
     if (!outputsReady()) return "OUTPUTS_LOCKED";
     const uint8_t requestedInjectors = programInjectorMask(p);
-    if (!st.resistanceDone) return "RESISTANCE_TEST_REQUIRED";
-    if (requestedInjectors == 0 ||
-        (requestedInjectors & (uint8_t)~st.resistancePassMask) != 0) return "INJECTOR_NOT_PASSED";
     if (st.estop) return "ESTOP_ACTIVE";
     if (st.levelLow) return "LEVEL_LOW";
   }
@@ -2153,7 +2197,12 @@ static void drawLeakResult(const EngineStatus &st) {
 
 static void drawRun(const EngineStatus &st) {
   drawTitle(phoneModeActive ? "RUN (PHONE)" : "RUN", st);
-  if (st.state == RUN_ACTIVE) {
+  if (st.resistanceBusy) {
+    uiPrintf(0, 18, "AUTO RESISTANCE TEST");
+    uiPrintf(0, 32, "INJECTOR %u/4", (unsigned)(st.resistanceChannel + 1));
+    uiPrintf(0, 44, "PUMP AND RAIL OFF");
+    drawFooter("PLEASE WAIT");
+  } else if (st.state == RUN_ACTIVE) {
     uiPrintf(0, 12, "STAGE %u/%u", (unsigned)(st.stage + 1), (unsigned)st.stageCount);
     uiPrintf(0, 22, "LEFT %lu s", (unsigned long)((st.remainingMs + 999) / 1000));
     if (st.waitStage) {
@@ -2573,6 +2622,7 @@ static void syncUiWithEngine(const EngineStatus &st) {
     screen = phoneModeActive ? SCREEN_PHONE : SCREEN_MODE;
     forceRender = true;
   }
+  if (screen == SCREEN_RUN && st.resistanceBusy) return;
   if (screen == SCREEN_RUN && (int32_t)(millis() - runGraceUntil) >= 0 && st.state != RUN_ACTIVE) {
     if (backK.pressed()) backK.consumeHold();
     if (st.state == RUN_WAIT_VOLUME) {
