@@ -767,9 +767,10 @@ private fun InjectorRoot() {
                     connected = connected,
                     phoneModeEnabled = phoneModeEnabled,
                     message = message,
-                    onStart = {
+                    onStart = { onResult ->
                         if (!connected || !phoneModeEnabled) {
                             message = "ابتدا دستگاه را متصل کن و Phone Mode را فعال کن."
+                            onResult(false)
                         } else {
                             api.startWithPump(
                                 Mode.MANUAL,
@@ -778,6 +779,7 @@ private fun InjectorRoot() {
                                 { progress -> message = progress }
                             ) { ok, response ->
                                 message = if (ok) "حالت رانندگی فعال شد. " + response else "شروع رانندگی ناموفق بود: " + response
+                                onResult(ok)
                             }
                         }
                     },
