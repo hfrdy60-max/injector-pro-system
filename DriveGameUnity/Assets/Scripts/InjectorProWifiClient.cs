@@ -145,7 +145,7 @@ public sealed class InjectorProWifiClient : MonoBehaviour
             }
             nextSendAt += interval;
             float now = Time.realtimeSinceStartup;
-            if (nextSendAt < now) nextSendAt = now + interval;
+            if (nextSendAt < now) nextSendAt = now;
             float delay = nextSendAt - now;
             if (delay > 0f) yield return new WaitForSecondsRealtime(delay);
         }
