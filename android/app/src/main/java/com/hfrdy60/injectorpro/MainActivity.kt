@@ -292,33 +292,48 @@ private class InjectorApi {
                 callback(false, "HEARTBEAT_REJECTED: " + hbResponse)
                 return@hb
             }
-            post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) pump@ { pumpOk, pumpResponse ->
-                if (id != sequenceId) {
-                    post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
-                    return@pump
+            post("/api/start", params + ("mode" to mode.key)) start@ { startOk, startResponse ->
+                if (id != sequenceId) return@start
+                if (!startOk) {
+                    callback(false, startResponse)
+                    return@start
                 }
-                if (!pumpOk) {
-                    callback(false, "PUMP_COMMAND_REJECTED: " + pumpResponse)
-                    return@pump
+                if (pumpPct <= 0) {
+                    callback(true, startResponse)
+                    return@start
                 }
-                val launch = Runnable {
-                if (id == sequenceId) {
-                    startMode(mode, params) { ok, response ->
-                        if (id != sequenceId) {
-                            stop { _, _ -> }
-                        } else if (!ok) {
-                            post("/api/pump", mapOf("pct" to "0")) { _, _ -> }
+                onProgress("تست خودکار مقاومت در حال انجام است؛ پمپ تا تأیید تست خاموش می‌ماند.")
+                fun waitForSafeRun(attempt: Int) {
+                    if (id != sequenceId) return
+                    get("/api/health") { healthOk, healthResponse ->
+                        if (id != sequenceId) return@get
+                        if (!healthOk) {
+                            callback(false, "دریافت وضعیت دستگاه ناموفق بود: " + healthResponse)
+                            return@get
                         }
-                        callback(ok && id == sequenceId, response)
+                        try {
+                            val startAt = healthResponse.indexOf('{')
+                            val status = JSONObject(healthResponse.substring(startAt))
+                            val state = status.optString("state", "IDLE")
+                            val event = status.optString("event", "NONE")
+                            if (state == "RUNNING" || state == "WAIT_VOLUME") {
+                                post("/api/pump", mapOf("pct" to pumpPct.coerceIn(0, 100).toString())) { pumpOk, pumpResponse ->
+                                    if (id != sequenceId) return@post
+                                    callback(pumpOk, if (pumpOk) "تست مقاومت تأیید شد؛ پمپ فعال شد. " + startResponse else "فعال‌سازی پمپ ناموفق بود: " + pumpResponse)
+                                }
+                            } else if (event == "RESISTANCE_BLOCKED" || state == "FAULT") {
+                                callback(false, "تست مقاومت یا بررسی ایمنی ناموفق بود؛ شستشو و پمپ فعال نشد. " + healthResponse)
+                            } else if (attempt >= 50) {
+                                callback(false, "پاسخ تست مقاومت در زمان مجاز دریافت نشد؛ پمپ خاموش ماند.")
+                            } else {
+                                sequenceTask = sequenceExecutor.schedule({ waitForSafeRun(attempt + 1) }, 100, TimeUnit.MILLISECONDS)
+                            }
+                        } catch (e: Exception) {
+                            callback(false, "وضعیت دستگاه قابل خواندن نیست: " + (e.message ?: healthResponse))
+                        }
                     }
                 }
-            }
-            if (primeSeconds > 0) {
-                onProgress("پمپ فعال شد؛ آماده‌سازی " + primeSeconds + " ثانیه‌ای در حال انجام است.")
-                sequenceTask = sequenceExecutor.schedule(launch, primeSeconds.toLong(), TimeUnit.SECONDS)
-                } else {
-                    launch.run()
-                }
+                waitForSafeRun(0)
             }
         }
     }
