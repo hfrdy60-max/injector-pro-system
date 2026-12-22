@@ -108,18 +108,6 @@
 #define INJPRO_RESISTANCE_CHECK_CONFIRMED 1
 #define INJPRO_PUMP_CALIBRATION_CONFIRMED 1
 
-// Optional hardware (set to 1 only when it is really wired).
-#define INJPRO_HAS_ESTOP_INPUT     0
-#define INJPRO_HAS_LEVEL_SWITCH    0
-#define INJPRO_HAS_PRESSURE_SENSOR 0
-#define INJPRO_HAS_SUPPLY_SENSE    0
-
-// GPIO34 is reserved for the V5 injector-resistance ADC. It cannot be shared
-// with the optional level switch input.
-#if INJPRO_HAS_LEVEL_SWITCH
-#error "GPIO34 is assigned to injector resistance measurement; move the level switch before enabling it."
-#endif
-
 static constexpr uint8_t PIN_SDA = 21;
 static constexpr uint8_t PIN_SCL = 22;
 static constexpr uint8_t PIN_NEXT = 18;
@@ -133,23 +121,10 @@ static constexpr uint8_t INJ_PINS[4] = {25, 26, 27, 13};
 static constexpr uint8_t PIN_PUMP = 32;
 static constexpr uint8_t PIN_RAIL = 23;
 
-static constexpr uint8_t PIN_LEVEL = 34;     // optional, external pull-up
-static constexpr uint8_t PIN_ESTOP = 35;     // optional, external pull-up
-static constexpr uint8_t PIN_PRESSURE = 36;  // optional, ADC1_CH0
-static constexpr uint8_t PIN_VSENSE = 39;    // optional, ADC1_CH3
 static constexpr uint8_t PIN_RESISTANCE = 34; // ADC1_CH6, V5 resistance-test input
 
 static constexpr uint8_t TEST_PINS[] = {25, 26, 27, 13, 32, 23};
 static constexpr uint8_t TEST_PIN_COUNT = sizeof(TEST_PINS) / sizeof(TEST_PINS[0]);
-
-// Sensor scaling (edit to match your divider / transducer).
-static constexpr float PRESSURE_DIV_RATIO = 1.5f;   // Vsensor = Vadc * ratio (5 V -> 3.3 V)
-static constexpr float PRESSURE_V0 = 0.5f;          // sensor volts at 0 bar
-static constexpr float PRESSURE_V1 = 4.5f;          // sensor volts at full scale
-static constexpr float PRESSURE_FS_BAR = 10.0f;
-static constexpr float VSUPPLY_DIV_RATIO = 11.0f;   // 100k / 10k divider
-static constexpr float SUPPLY_MIN_V = 9.0f;
-static constexpr float SUPPLY_MAX_V = 16.5f;
 
 // V5 resistance divider: 3.3 V -> 100 ohm reference -> GPIO34 ADC node.
 // The selected injector coil is returned to GND through its low-side MOSFET.
@@ -162,7 +137,6 @@ static constexpr uint32_t RES_CHANNEL_TIMEOUT_MS = 1000;
 static constexpr uint32_t RES_SESSION_TIMEOUT_MS = 2500;
 
 static constexpr uint8_t OLED_ADDR_A = 0x3C;
-static constexpr uint8_t OLED_ADDR_B = 0x3D;
 
 // Pump
 static constexpr uint32_t PUMP_PWM_HZ = 20000;
@@ -590,8 +564,7 @@ static bool pumpFromPhone = false, pumpHoldLock = false;
 static uint32_t pumpOnSinceMs = 0;
 static bool pumpRunning = false;
 
-static float sPressure = NAN, sSupply = NAN;
-static bool estopActive = false, levelLowActive = false;
+static float sPressure = NAN, sSupply = NAN; // API compatibility: no optional sensors fitted
 
 // Only the engine task owns these resistance-test states and injector GPIOs.
 static bool resistanceBusy = false, resistanceDone = false, resistanceAllOk = false;
@@ -816,7 +789,7 @@ static void resistanceTick(uint32_t nowMs) {
     resistanceFinish(false);
     return;
   }
-  if (eState == RUN_FAULT || estopActive || levelLowActive ||
+  if (eState == RUN_FAULT ||
       (uint32_t)(nowMs - resistanceStartedAt) > RES_SESSION_TIMEOUT_MS ||
       (uint32_t)(nowMs - resistanceChannelAt) > RES_CHANNEL_TIMEOUT_MS) {
     resistanceFinish(false);
@@ -1025,13 +998,13 @@ static void engineHandleMailbox(uint64_t nowUs) {
     if (eState == RUN_ACTIVE) {
       finishRun(stopWhy, RUN_IDLE);
     } else if (eState == RUN_FAULT) {
-      if (!estopActive) { eState = RUN_IDLE; eEvent = EV_NONE; }
+      eState = RUN_IDLE; eEvent = EV_NONE;
     } else {
       eState = RUN_IDLE;
     }
     pumpOffNow();
   }
-  if (doAck && eState == RUN_FAULT && !estopActive) { eState = RUN_IDLE; eEvent = EV_NONE; }
+  if (doAck && eState == RUN_FAULT) { eState = RUN_IDLE; eEvent = EV_NONE; }
 
   if (doResistanceCancel && resistanceBusy) resistanceFinish(false);
   if (doResistanceStart && !doStop && eState != RUN_ACTIVE && eState != RUN_FAULT &&
@@ -1101,12 +1074,6 @@ static void engineHandleMailbox(uint64_t nowUs) {
 
 static void pumpTick(uint32_t nowMs) {
   bool blocked = !outputsReady() || pumpHoldLock || eState == RUN_FAULT;
-#if INJPRO_HAS_ESTOP_INPUT
-  if (estopActive) blocked = true;
-#endif
-#if INJPRO_HAS_LEVEL_SWITCH
-  if (levelLowActive) blocked = true;
-#endif
   if (blocked) { pumpTarget = 0; pumpFromPhone = false; }
   const uint8_t tgt = pumpTarget;
   if (tgt > pumpApplied) {
@@ -1127,27 +1094,8 @@ static void pumpTick(uint32_t nowMs) {
   }
 }
 
-static void sampleSensors() {
-#if INJPRO_HAS_PRESSURE_SENSOR
-  {
-    uint32_t mv = 0;
-    for (uint8_t i = 0; i < 8; ++i) mv += analogReadMilliVolts(PIN_PRESSURE);
-    const float vs = (mv / 8.0f) / 1000.0f * PRESSURE_DIV_RATIO;
-    float bar = (vs - PRESSURE_V0) / (PRESSURE_V1 - PRESSURE_V0) * PRESSURE_FS_BAR;
-    sPressure = bar < 0.0f ? 0.0f : bar;
-  }
-#endif
-#if INJPRO_HAS_SUPPLY_SENSE
-  {
-    uint32_t mv = 0;
-    for (uint8_t i = 0; i < 8; ++i) mv += analogReadMilliVolts(PIN_VSENSE);
-    sSupply = (mv / 8.0f) / 1000.0f * VSUPPLY_DIV_RATIO;
-  }
-#endif
-}
-
 static void engineSafety(uint32_t nowMs) {
-  static uint8_t estopCnt = 0, levelCnt = 0, backCnt = 0, supplyCnt = 0;
+  static uint8_t backCnt = 0;
 
   // 1. UI stall: the panel loop stopped refreshing -> nobody can steer, shut everything.
   if ((eState == RUN_ACTIVE || pumpApplied > 0) && (uint32_t)(nowMs - engUiAliveMs) > UI_STALL_MS) {
@@ -1162,35 +1110,12 @@ static void engineSafety(uint32_t nowMs) {
     pumpOffNow();
     return;
   }
-  // 3. E-stop input (HIGH = pressed or wire broken) and level switch (HIGH = low / broken).
-#if INJPRO_HAS_ESTOP_INPUT
-  if (digitalRead(PIN_ESTOP) == HIGH) { if (estopCnt < 20) ++estopCnt; } else estopCnt = 0;
-  estopActive = estopCnt >= 5;
-  if (estopActive && eState != RUN_FAULT) { engineFault(EV_ESTOP); return; }
-#else
-  (void)estopCnt;
-#endif
-#if INJPRO_HAS_LEVEL_SWITCH
-  if (digitalRead(PIN_LEVEL) == HIGH) { if (levelCnt < 50) ++levelCnt; } else levelCnt = 0;
-  levelLowActive = levelCnt >= 25;
-  if (levelLowActive && (eState == RUN_ACTIVE || pumpApplied > 0)) { engineFault(EV_LEVEL_LOW); return; }
-#else
-  (void)levelCnt;
-#endif
   // 4. Phone heartbeat.
   if (eState == RUN_ACTIVE && eSmart && !heartbeatFresh(nowMs)) { engineFault(EV_PHONE_TIMEOUT); return; }
   if (pumpFromPhone && pumpTarget > 0 && !heartbeatFresh(nowMs)) {
     pumpOffNow();
     setEvent(EV_PUMP_PHONE_LOST);
   }
-  // 5. Supply range while injecting.
-#if INJPRO_HAS_SUPPLY_SENSE
-  if (eState == RUN_ACTIVE && railOn && !isnan(sSupply) && (sSupply < SUPPLY_MIN_V || sSupply > SUPPLY_MAX_V)) {
-    if (++supplyCnt >= 100) { engineFault(EV_SUPPLY_RANGE); return; }
-  } else supplyCnt = 0;
-#else
-  (void)supplyCnt;
-#endif
 }
 
 static void publishStatus(uint64_t nowUs, uint32_t nowMs) {
@@ -1246,7 +1171,7 @@ static void engineTask(void *) {
     esp_task_wdt_init(&cfg);
     esp_task_wdt_add(nullptr);
   }
-  uint32_t lastPumpMs = 0, lastSensorMs = 0;
+  uint32_t lastPumpMs = 0;
   for (;;) {
     esp_task_wdt_reset();
     uint64_t nowUs = esp_timer_get_time();
@@ -1258,13 +1183,6 @@ static void engineTask(void *) {
     resistanceTick(nowMs);
     sequencerTick(esp_timer_get_time());
     if ((uint32_t)(nowMs - lastPumpMs) >= 20) { lastPumpMs = nowMs; pumpTick(nowMs); }
-    if ((uint32_t)(nowMs - lastSensorMs) >= 50) {
-      const uint64_t nc = nextInjEventUs();
-      if (nc == UINT64_MAX || (int64_t)(nc - esp_timer_get_time()) > 4000) {
-        lastSensorMs = nowMs;
-        sampleSensors();
-      }
-    }
     publishStatus(esp_timer_get_time(), nowMs);
 
     // Precise timing: sleep while the next injector edge is far, spin when it is close.
@@ -2695,23 +2613,11 @@ static void syncUiWithEngine(const EngineStatus &st) {
 static bool initDisplay() {
   Wire.begin(PIN_SDA, PIN_SCL);
   Wire.setClock(400000);
-  Serial.print("I2C devices:");
-  bool any = false;
-  for (uint8_t a = 1; a < 127; ++a) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", (unsigned)a); any = true; }
-  }
-  Serial.println(any ? "" : " none");
-  const uint8_t addrs[2] = {OLED_ADDR_A, OLED_ADDR_B};
-  for (uint8_t i = 0; i < 2; ++i) {
-    Wire.beginTransmission(addrs[i]);
-    if (Wire.endTransmission() == 0 && display.begin(SSD1306_SWITCHCAPVCC, addrs[i])) {
-      display.clearDisplay();
-      display.display();
-      return true;
-    }
-  }
-  return false;
+  Wire.beginTransmission(OLED_ADDR_A);
+  if (Wire.endTransmission() != 0 || !display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR_A)) return false;
+  display.clearDisplay();
+  display.display();
+  return true;
 }
 
 void setup() {
@@ -2720,10 +2626,7 @@ void setup() {
   pinMode(PIN_PUMP, OUTPUT);  digitalWrite(PIN_PUMP, LOW);
   for (uint8_t i = 0; i < 4; ++i) { pinMode(INJ_PINS[i], OUTPUT); digitalWrite(INJ_PINS[i], LOW); }
 
-  Serial.begin(115200);
-  delay(50);
   analogSetPinAttenuation(PIN_RESISTANCE, ADC_6db);
-  Serial.printf("\nInjectorPro %s  outputs=%s\n", FW_VERSION, outputsReady() ? "ARMED" : "LOCKED");
 
   nextK.begin(); prevK.begin(); okK.begin(); backK.begin(); pumpUpK.begin(); pumpDnK.begin();
 #if INJPRO_HAS_ESTOP_INPUT
@@ -2734,25 +2637,21 @@ void setup() {
 #endif
 
   displayOk = initDisplay();
-  if (!displayOk) Serial.println("OLED not found - running headless (phone + serial only)");
+  // Phone API remains available if the OLED is not connected.
 
   loadConfig();
   if (outputsReady()) {
     pumpAttached = ledcAttach(PIN_PUMP, PUMP_PWM_HZ, PUMP_PWM_BITS);
     if (pumpAttached) ledcWrite(PIN_PUMP, 0);
-    else Serial.println("ERROR: pump PWM attach failed");
   }
   setupNetwork();
   loadNormalForUi();
   engineStart();
-  Serial.printf("AP %s  key %s  http://192.168.4.1\n", AP_SSID, apPassword.c_str());
+  // Connection details are shown on the OLED Phone Mode screen.
 }
 
 void loop() {
   engUiAliveMs = millis();
-  static uint8_t lastSta = 255;
-  const uint8_t sta = (uint8_t)WiFi.softAPgetStationNum();
-  if (sta != lastSta) { lastSta = sta; Serial.printf("Wi-Fi clients: %u\n", (unsigned)sta); }
   server.handleClient();
   handleUiInput(engineSnapshot());
   const EngineStatus st = engineSnapshot();
