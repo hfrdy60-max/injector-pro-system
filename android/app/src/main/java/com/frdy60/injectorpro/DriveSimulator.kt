@@ -29,7 +29,7 @@ internal fun DriveSimulatorScreen(
     connected: Boolean,
     phoneModeEnabled: Boolean,
     message: String,
-    onStart: () -> Unit,
+    onStart: (onResult: (Boolean) -> Unit) -> Unit,
     onLive: (Int, Int, Int, Int) -> Unit,
     onStop: () -> Unit
 ) {
@@ -127,7 +127,7 @@ internal fun DriveSimulatorScreen(
         }
         if (!connected || !phoneModeEnabled) Text("برای اجرای رانندگی، به Wi-Fi دستگاه وصل شو و Phone Mode را فعال کن.", color = MaterialTheme.colorScheme.error)
         if (!running) {
-            Button(onClick = { onStart(); running = true }, enabled = connected && phoneModeEnabled, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+            Button(onClick = { onStart { accepted -> running = accepted } }, enabled = connected && phoneModeEnabled, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                 Text("شروع رانندگی و اتصال به انژکتورها")
             }
         } else {
