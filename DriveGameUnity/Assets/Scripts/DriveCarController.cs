@@ -98,9 +98,24 @@ public sealed class DriveCarController : MonoBehaviour
         visual.SetPositionAndRotation(position, rotation);
     }
 
-    public void ShiftUp() { Gear = Mathf.Min(5, Gear + 1); }
-    public void ShiftDown() { Gear = Mathf.Max(-1, Gear - 1); }
-    public void SetNeutral() { Gear = 0; }
+    public void ShiftUp()
+    {
+        if (clutch < 0.65f) return;
+        Gear = Mathf.Min(5, Gear + 1);
+    }
+
+    public void ShiftDown()
+    {
+        if (clutch < 0.65f) return;
+        if (Gear == 0 && SpeedKmh > 5f) return;
+        if (Gear == 1 && SpeedKmh > 5f) { Gear = 0; return; }
+        Gear = Mathf.Max(-1, Gear - 1);
+    }
+
+    public void SetNeutral()
+    {
+        if (clutch >= 0.65f) Gear = 0;
+    }
 
     public void SetPedals(float gas, float brakeValue, float clutchValue)
     {
