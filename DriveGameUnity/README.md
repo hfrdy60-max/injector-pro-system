@@ -44,3 +44,18 @@ The current vehicle is a procedural placeholder model with WheelCollider physics
 
 ## Current milestone
 M0: standalone Unity project scaffold, procedural low-poly city/car, mobile controls, basic vehicle dynamics, and authenticated ESP32 Wi-Fi client. No signed APK is included yet; Unity Android build requires a local Unity installation and Android modules.
+
+
+## One-time cloud build requirement (Unity Personal license)
+GitHub Actions cannot activate a Unity Editor without a Unity license file. The first cloud build stops before compilation if the repository secret is absent.
+
+To enable APK builds:
+1. On a supported Windows 10/11, macOS, or Linux computer, install Unity Hub and Unity Editor **2022.3.62f1** with Android Build Support.
+2. Activate a free **Unity Personal** license in Unity Hub.
+3. Create/export the Unity license file for CI following the GameCI activation guide: https://game.ci/docs/github/activation
+4. In GitHub open **Settings → Secrets and variables → Actions → New repository secret**.
+5. Set the secret name exactly to `UNITY_LICENSE` and paste the complete license-file contents as its value. Do not send the license file or its contents in chat.
+6. Open **Actions → Drive Game Android APK → Run workflow** on branch `drive-game-unity`.
+7. When the run succeeds, download the `INJECTOR-PRO-DRIVE-GAME-APK` artifact and install the APK on Android.
+
+Unity 2022.3 does not support Windows 7. A Windows 7-only PC cannot activate/build this Unity project locally; use a supported computer for the one-time license activation or choose a different engine/toolchain.
