@@ -114,6 +114,12 @@
 #define INJPRO_HAS_PRESSURE_SENSOR 0
 #define INJPRO_HAS_SUPPLY_SENSE    0
 
+// GPIO34 is reserved for the V5 injector-resistance ADC. It cannot be shared
+// with the optional level switch input.
+#if INJPRO_HAS_LEVEL_SWITCH
+#error "GPIO34 is assigned to injector resistance measurement; move the level switch before enabling it."
+#endif
+
 static constexpr uint8_t PIN_SDA = 21;
 static constexpr uint8_t PIN_SCL = 22;
 static constexpr uint8_t PIN_NEXT = 18;
@@ -131,6 +137,7 @@ static constexpr uint8_t PIN_LEVEL = 34;     // optional, external pull-up
 static constexpr uint8_t PIN_ESTOP = 35;     // optional, external pull-up
 static constexpr uint8_t PIN_PRESSURE = 36;  // optional, ADC1_CH0
 static constexpr uint8_t PIN_VSENSE = 39;    // optional, ADC1_CH3
+static constexpr uint8_t PIN_RESISTANCE = 34; // ADC1_CH6, V5 resistance-test input
 
 static constexpr uint8_t TEST_PINS[] = {25, 26, 27, 13, 32, 23};
 static constexpr uint8_t TEST_PIN_COUNT = sizeof(TEST_PINS) / sizeof(TEST_PINS[0]);
@@ -143,6 +150,16 @@ static constexpr float PRESSURE_FS_BAR = 10.0f;
 static constexpr float VSUPPLY_DIV_RATIO = 11.0f;   // 100k / 10k divider
 static constexpr float SUPPLY_MIN_V = 9.0f;
 static constexpr float SUPPLY_MAX_V = 16.5f;
+
+// V5 resistance divider: 3.3 V -> 100 ohm reference -> GPIO34 ADC node.
+// The selected injector coil is returned to GND through its low-side MOSFET.
+static constexpr float RES_PULLUP_OHMS = 100.0f;
+static constexpr float RES_SUPPLY_MV = 3300.0f;
+static constexpr uint32_t RES_ADC_SAT_MV = 1500;
+static constexpr uint32_t RES_DWELL_MS = 100;
+static constexpr uint32_t RES_SAMPLE_INTERVAL_MS = 5;
+static constexpr uint32_t RES_CHANNEL_TIMEOUT_MS = 1000;
+static constexpr uint32_t RES_SESSION_TIMEOUT_MS = 2500;
 
 static constexpr uint8_t OLED_ADDR_A = 0x3C;
 static constexpr uint8_t OLED_ADDR_B = 0x3D;
@@ -213,6 +230,14 @@ enum EventCode : uint8_t {
   EV_PUMP_PHONE_LOST, EV_OUTPUTS_LOCKED
 };
 
+enum ResistanceCode : uint8_t {
+  RESISTANCE_OK = 0,
+  RESISTANCE_BAD = 1,
+  RESISTANCE_OPEN = 2,
+  RESISTANCE_SHORT = 3,
+  RESISTANCE_NOT_TESTED = 4
+};
+
 struct EngineStatus {
   RunState state;
   EventCode event;
@@ -227,10 +252,15 @@ struct EngineStatus {
   uint32_t pulsesPerInjector;
   float pressureBar, supplyV;
   bool estop, levelLow;
+  bool resistanceBusy, resistanceDone, resistanceAllOk;
+  uint8_t resistanceChannel, resistancePassMask;
+  uint8_t resistanceStatus[4];
+  uint16_t resistanceTenths[4], resistanceLiveTenths;
 };
 
 struct EngineMailbox {
   bool start, stop, ack, pumpSet, pumpPhone, smart, flow;
+  bool resistanceStart, resistanceCancel, resistancePhone;
   EventCode stopWhy;
   uint8_t pumpPct;
   ProgramData program;
@@ -401,6 +431,13 @@ static bool programNeedsPower(const ProgramData &p) {
   return false;
 }
 
+static uint8_t programInjectorMask(const ProgramData &p) {
+  uint8_t mask = 0;
+  for (uint8_t i = 0; i < p.stageCount; ++i)
+    if (p.stages[i].type == STAGE_INJECT) mask |= (uint8_t)(p.stages[i].mask & 0x0F);
+  return mask;
+}
+
 static ProgramData newProgram() {
   ProgramData p;
   memset(&p, 0, sizeof(p));
@@ -554,6 +591,20 @@ static bool pumpRunning = false;
 static float sPressure = NAN, sSupply = NAN;
 static bool estopActive = false, levelLowActive = false;
 
+// Only the engine task owns these resistance-test states and injector GPIOs.
+static bool resistanceBusy = false, resistanceDone = false, resistanceAllOk = false;
+static bool resistancePhoneOwned = false;
+static uint8_t resistanceChannel = 0, resistancePassMask = 0;
+static uint8_t resistanceStatus[4] = {
+  RESISTANCE_NOT_TESTED, RESISTANCE_NOT_TESTED,
+  RESISTANCE_NOT_TESTED, RESISTANCE_NOT_TESTED
+};
+static uint16_t resistanceTenths[4] = {0, 0, 0, 0};
+static uint16_t resistanceLiveTenths = 0;
+static uint8_t resistanceSampleCount = 0;
+static uint32_t resistanceStartedAt = 0, resistanceChannelAt = 0;
+static uint32_t resistanceSampleAt = 0, resistanceSampleSumMv = 0;
+
 static void setEvent(EventCode e) { eEvent = e; ++eSeq; }
 
 static void setRail(bool on) {
@@ -663,7 +714,149 @@ static void stopAllNow() {
   pumpOffNow();
 }
 
+static uint16_t resistanceAdcToTenths(uint32_t mv) {
+  if (mv >= RES_ADC_SAT_MV || mv >= (uint32_t)RES_SUPPLY_MV) return 65535;
+  const float denominator = RES_SUPPLY_MV - (float)mv;
+  if (denominator <= 0.0f) return 65535;
+  const float ohms = RES_PULLUP_OHMS * (float)mv / denominator;
+  if (ohms >= 6553.5f) return 65535;
+  return (uint16_t)(ohms * 10.0f + 0.5f);
+}
+
+static uint32_t resistanceReadMilliVolts() {
+  uint32_t samples[9];
+  for (uint8_t i = 0; i < 9; ++i) samples[i] = analogReadMilliVolts(PIN_RESISTANCE);
+  for (uint8_t i = 1; i < 9; ++i) {
+    const uint32_t value = samples[i];
+    int8_t j = (int8_t)i - 1;
+    while (j >= 0 && samples[j] > value) { samples[j + 1] = samples[j]; --j; }
+    samples[j + 1] = value;
+  }
+  return (samples[2] + samples[3] + samples[4] + samples[5] + samples[6]) / 5U;
+}
+
+static uint8_t classifyResistance(uint16_t tenths) {
+  if (tenths == 65535 || tenths > 1000) return RESISTANCE_OPEN;
+  if (tenths < 10) return RESISTANCE_SHORT;
+  if (tenths >= 90 && tenths <= 170) return RESISTANCE_OK;
+  return RESISTANCE_BAD;
+}
+
+static void resistanceAllPinsLow() {
+  for (uint8_t i = 0; i < 4; ++i) {
+    pinMode(INJ_PINS[i], OUTPUT);
+    digitalWrite(INJ_PINS[i], LOW);
+  }
+}
+
+static void resistanceFinish(bool completed) {
+  resistanceAllPinsLow();
+  setRail(false);
+  pumpOffNow();
+  stopInjectors();
+  resistanceBusy = false;
+  resistancePhoneOwned = false;
+  resistanceLiveTenths = 0;
+  resistanceSampleCount = 0;
+  if (completed) {
+    resistanceDone = true;
+    resistanceAllOk = (resistancePassMask == 0x0F);
+  } else {
+    resistanceDone = false;
+    resistanceAllOk = false;
+    resistancePassMask = 0;
+  }
+}
+
+static void resistanceStartInternal(bool phoneOwned) {
+  stopAllNow();
+  resistanceAllPinsLow();
+  pinMode(PIN_RESISTANCE, INPUT);
+  resistanceBusy = true;
+  resistanceDone = false;
+  resistanceAllOk = false;
+  resistancePhoneOwned = phoneOwned;
+  resistancePassMask = 0;
+  resistanceChannel = 0;
+  resistanceLiveTenths = 0;
+  resistanceStartedAt = millis();
+  resistanceChannelAt = resistanceStartedAt;
+  resistanceSampleAt = 0;
+  resistanceSampleCount = 0;
+  resistanceSampleSumMv = 0;
+  for (uint8_t i = 0; i < 4; ++i) {
+    resistanceStatus[i] = RESISTANCE_NOT_TESTED;
+    resistanceTenths[i] = 0;
+  }
+  // V5 method: rail relay remains OFF; only one low-side MOSFET is enabled.
+  digitalWrite(INJ_PINS[resistanceChannel], HIGH);
+}
+
+static void resistanceAdvance() {
+  digitalWrite(INJ_PINS[resistanceChannel], LOW);
+  ++resistanceChannel;
+  if (resistanceChannel >= 4) {
+    resistanceFinish(true);
+    return;
+  }
+  resistanceChannelAt = millis();
+  resistanceSampleAt = 0;
+  resistanceSampleCount = 0;
+  resistanceSampleSumMv = 0;
+  resistanceLiveTenths = 0;
+  digitalWrite(INJ_PINS[resistanceChannel], HIGH);
+}
+
+static void resistanceTick(uint32_t nowMs) {
+  if (!resistanceBusy) return;
+  if (resistancePhoneOwned &&
+      (engHeartbeatMs == 0 || (uint32_t)(nowMs - engHeartbeatMs) > HEARTBEAT_TIMEOUT_MS)) {
+    resistanceFinish(false);
+    return;
+  }
+  if (eState == RUN_FAULT || estopActive || levelLowActive ||
+      (uint32_t)(nowMs - resistanceStartedAt) > RES_SESSION_TIMEOUT_MS ||
+      (uint32_t)(nowMs - resistanceChannelAt) > RES_CHANNEL_TIMEOUT_MS) {
+    resistanceFinish(false);
+    return;
+  }
+
+  if (!resistanceSampleAt ||
+      (uint32_t)(nowMs - resistanceSampleAt) >= RES_SAMPLE_INTERVAL_MS) {
+    const uint32_t sampleMv = resistanceReadMilliVolts();
+    resistanceLiveTenths = resistanceAdcToTenths(sampleMv);
+    resistanceSampleSumMv += sampleMv;
+    if (resistanceSampleCount < 255U) ++resistanceSampleCount;
+    resistanceSampleAt = nowMs;
+
+    // V5 short-circuit fast path: a near-zero reading persisting past 60 ms
+    // is classified immediately so the channel is not held energized longer.
+    if (resistanceLiveTenths < 10 &&
+        (uint32_t)(nowMs - resistanceChannelAt) > 60U) {
+      resistanceTenths[resistanceChannel] = resistanceLiveTenths;
+      resistanceStatus[resistanceChannel] = RESISTANCE_SHORT;
+      resistanceAdvance();
+      return;
+    }
+  }
+
+  if ((uint32_t)(nowMs - resistanceChannelAt) >= RES_DWELL_MS) {
+    digitalWrite(INJ_PINS[resistanceChannel], LOW);
+    if (!resistanceSampleCount) {
+      resistanceFinish(false);
+      return;
+    }
+    const uint16_t averageMv = (uint16_t)(resistanceSampleSumMv / resistanceSampleCount);
+    resistanceTenths[resistanceChannel] = resistanceAdcToTenths(averageMv);
+    resistanceStatus[resistanceChannel] = classifyResistance(resistanceTenths[resistanceChannel]);
+    if (resistanceStatus[resistanceChannel] == RESISTANCE_OK)
+      resistancePassMask |= (uint8_t)(1U << resistanceChannel);
+    resistanceAdvance();
+  }
+}
+
 static void engineFault(EventCode ev) {
+  if (resistanceBusy) resistanceFinish(false);
   stopAllNow();
   eState = RUN_FAULT;
   setEvent(ev);
@@ -806,17 +999,23 @@ static inline bool heartbeatFresh(uint32_t nowMs) {
 
 static void engineHandleMailbox(uint64_t nowUs) {
   bool doStart, doStop, doAck, doPump, pumpPhone, smart, flow;
+  bool doResistanceStart, doResistanceCancel, resistancePhone;
   EventCode stopWhy;
   uint8_t pumpPct;
   portENTER_CRITICAL(&engMux);
   doStart = mb.start; doStop = mb.stop; doAck = mb.ack; doPump = mb.pumpSet;
   pumpPhone = mb.pumpPhone; smart = mb.smart; flow = mb.flow;
+  doResistanceStart = mb.resistanceStart;
+  doResistanceCancel = mb.resistanceCancel;
+  resistancePhone = mb.resistancePhone;
   stopWhy = mb.stopWhy; pumpPct = mb.pumpPct;
   if (doStart) memcpy(&prog, &mb.program, sizeof(prog));
   mb.start = mb.stop = mb.ack = mb.pumpSet = false;
+  mb.resistanceStart = mb.resistanceCancel = false;
   portEXIT_CRITICAL(&engMux);
 
   if (doStop) {
+    if (resistanceBusy) resistanceFinish(false);
     if (eState == RUN_ACTIVE) {
       finishRun(stopWhy, RUN_IDLE);
     } else if (eState == RUN_FAULT) {
@@ -828,9 +1027,20 @@ static void engineHandleMailbox(uint64_t nowUs) {
   }
   if (doAck && eState == RUN_FAULT && !estopActive) { eState = RUN_IDLE; eEvent = EV_NONE; }
 
+  if (doResistanceCancel && resistanceBusy) resistanceFinish(false);
+  if (doResistanceStart && eState != RUN_ACTIVE && eState != RUN_FAULT &&
+      !resistanceBusy && pumpApplied == 0 && pumpTarget == 0 && !railOn) {
+    resistanceStartInternal(resistancePhone);
+  }
+
   if (doStart && eState != RUN_ACTIVE && eState != RUN_FAULT) {
     const char *why = validateProgram(prog);
-    if (why || (programNeedsPower(prog) && !outputsReady())) {
+    const uint8_t requestedInjectors = programInjectorMask(prog);
+    const bool resistanceReady = !programNeedsPower(prog) ||
+        (resistanceDone && requestedInjectors != 0 &&
+         (requestedInjectors & (uint8_t)~resistancePassMask) == 0);
+    if (why || (programNeedsPower(prog) && !outputsReady()) ||
+        !resistanceReady || resistanceBusy) {
       setEvent(EV_OUTPUTS_LOCKED);
     } else {
       stopInjectors();
@@ -846,7 +1056,7 @@ static void engineHandleMailbox(uint64_t nowUs) {
 
   if (doPump) {
     if (pumpPct > PUMP_MAX_PCT) pumpPct = PUMP_MAX_PCT;
-    if (pumpHoldLock || !outputsReady() || eState == RUN_FAULT) {
+    if (pumpHoldLock || !outputsReady() || eState == RUN_FAULT || resistanceBusy) {
       pumpTarget = 0; pumpFromPhone = false;
     } else {
       pumpTarget = pumpPct;
@@ -912,8 +1122,9 @@ static void engineSafety(uint32_t nowMs) {
   }
   // 2. BACK key polled here (1 kHz), independent of the UI loop.
   if (digitalRead(PIN_BACK) == LOW) { if (backCnt < 250) ++backCnt; } else backCnt = 0;
-  if (eState == RUN_ACTIVE && backCnt == 20) {
-    finishRun(EV_STOPPED_USER, RUN_IDLE);
+  if ((eState == RUN_ACTIVE || resistanceBusy) && backCnt == 20) {
+    if (resistanceBusy) resistanceFinish(false);
+    if (eState == RUN_ACTIVE) finishRun(EV_STOPPED_USER, RUN_IDLE);
     pumpOffNow();
     return;
   }
@@ -978,6 +1189,14 @@ static void publishStatus(uint64_t nowUs, uint32_t nowMs) {
   s.supplyV = sSupply;
   s.estop = estopActive;
   s.levelLow = levelLowActive;
+  s.resistanceBusy = resistanceBusy;
+  s.resistanceDone = resistanceDone;
+  s.resistanceAllOk = resistanceAllOk;
+  s.resistanceChannel = resistanceChannel;
+  s.resistancePassMask = resistancePassMask;
+  s.resistanceLiveTenths = resistanceLiveTenths;
+  memcpy(s.resistanceStatus, resistanceStatus, sizeof(resistanceStatus));
+  memcpy(s.resistanceTenths, resistanceTenths, sizeof(resistanceTenths));
   portENTER_CRITICAL(&engMux);
   engStatus = s;
   portEXIT_CRITICAL(&engMux);
@@ -1002,6 +1221,7 @@ static void engineTask(void *) {
     nowUs = esp_timer_get_time();
     injService(nowUs);
     engineSafety(nowMs);
+    resistanceTick(nowMs);
     sequencerTick(esp_timer_get_time());
     if ((uint32_t)(nowMs - lastPumpMs) >= 20) { lastPumpMs = nowMs; pumpTick(nowMs); }
     if ((uint32_t)(nowMs - lastSensorMs) >= 50) {
@@ -1066,10 +1286,24 @@ static void engineRequestPump(uint8_t pct, bool fromPhone) {
   portEXIT_CRITICAL(&engMux);
 }
 
+static void engineRequestResistanceStart(bool phoneOwned) {
+  portENTER_CRITICAL(&engMux);
+  mb.resistancePhone = phoneOwned;
+  mb.resistanceStart = true;
+  portEXIT_CRITICAL(&engMux);
+}
+
+static void engineRequestResistanceCancel() {
+  portENTER_CRITICAL(&engMux);
+  mb.resistanceCancel = true;
+  portEXIT_CRITICAL(&engMux);
+}
+
 static void engineStart() {
   memset(&engStatus, 0, sizeof(engStatus));
   engStatus.pressureBar = NAN;
   engStatus.supplyV = NAN;
+  for (uint8_t i = 0; i < 4; ++i) engStatus.resistanceStatus[i] = RESISTANCE_NOT_TESTED;
   memset(&mb, 0, sizeof(mb));
   memset(inj, 0, sizeof(inj));
   for (uint8_t i = 0; i < 4; ++i) { inj[i].pin = INJ_PINS[i]; inj[i].cut = true; }
@@ -1086,6 +1320,10 @@ static const char *startPrecheck(const ProgramData &p, bool smart) {
   if (st.state == RUN_FAULT) return "FAULT_ACK_REQUIRED";
   if (programNeedsPower(p)) {
     if (!outputsReady()) return "OUTPUTS_LOCKED";
+    const uint8_t requestedInjectors = programInjectorMask(p);
+    if (!st.resistanceDone) return "RESISTANCE_TEST_REQUIRED";
+    if (requestedInjectors == 0 ||
+        (requestedInjectors & (uint8_t)~st.resistancePassMask) != 0) return "INJECTOR_NOT_PASSED";
     if (st.estop) return "ESTOP_ACTIVE";
     if (st.levelLow) return "LEVEL_LOW";
   }
