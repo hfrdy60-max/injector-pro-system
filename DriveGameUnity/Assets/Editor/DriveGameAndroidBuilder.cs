@@ -10,8 +10,10 @@ public static class DriveGameAndroidBuilder
     [MenuItem("INJECTOR PRO/Build Android APK")]
     public static void BuildAndroid()
     {
-        const string output = "Build/INJECTOR_PRO_DRIVE_GAME.apk";
-        Directory.CreateDirectory("Build");
+        string projectRoot = Directory.GetParent(Application.dataPath).FullName;
+        string buildDirectory = Path.Combine(projectRoot, "Build");
+        string output = Path.Combine(buildDirectory, "INJECTOR_PRO_DRIVE_GAME.apk");
+        Directory.CreateDirectory(buildDirectory);
 
         EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Android, BuildTarget.Android);
         PlayerSettings.productName = "INJECTOR PRO DRIVE";
@@ -24,7 +26,7 @@ public static class DriveGameAndroidBuilder
         PlayerSettings.stripEngineCode = true;
         PlayerSettings.runInBackground = true;
 
-        const string scenePath = "Assets/Scenes/DriveGame.unity";
+        string scenePath = Path.Combine(projectRoot, "Assets/Scenes/DriveGame.unity");
         if (!File.Exists(scenePath))
         {
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
