@@ -6,6 +6,8 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +20,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -36,12 +42,19 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val palette = darkColorScheme(
-            primary = Color(0xFF56E0C0), onPrimary = Color(0xFF06251F),
-            secondary = Color(0xFF8DAAFF), tertiary = Color(0xFFFFB86B),
-            background = Color(0xFF0A1118), surface = Color(0xFF121D27),
-            surfaceVariant = Color(0xFF1B2A36), error = Color(0xFFFF647C)
+            primary = Color(0xFF55E6C2), onPrimary = Color(0xFF05231E),
+            secondary = Color(0xFF8DAEFF), onSecondary = Color(0xFF101D3A),
+            tertiary = Color(0xFFFFC078), background = Color(0xFF070E16),
+            onBackground = Color(0xFFEAF2F8), surface = Color(0xFF101B27),
+            onSurface = Color(0xFFEAF2F8), surfaceVariant = Color(0xFF1A2A39),
+            onSurfaceVariant = Color(0xFFB8C8D6), outline = Color(0xFF30485A),
+            error = Color(0xFFFF718A)
         )
-        setContent { MaterialTheme(colorScheme = palette) { Surface(color = palette.background) { InjectorRoot() } } }
+        setContent {
+            MaterialTheme(colorScheme = palette, typography = Typography(defaultFontFamily = FontFamily.SansSerif)) {
+                Surface(modifier = Modifier.fillMaxSize(), color = palette.background) { InjectorRoot() }
+            }
+        }
     }
 }
 
@@ -128,6 +141,9 @@ private class InjectorApi {
     @Volatile var baseUrl: String = "http://192.168.4.1"
     private var heartbeatTask: ScheduledFuture<*>? = null
     @Volatile private var sessionToken: String = ""
+    @Volatile var onHeartbeatLost: (() -> Unit)? = null
+    @Volatile private var heartbeatMisses = 0
+    @Volatile private var heartbeatLossReported = false
 
     fun get(path: String, callback: (Boolean, String) -> Unit) =
         request("GET", path, emptyMap(), callback)
@@ -203,6 +219,7 @@ private class InjectorApi {
 
     private fun requestRaw(path: String) {
         var connection: HttpURLConnection? = null
+        var succeeded = false
         try {
             connection = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -213,11 +230,21 @@ private class InjectorApi {
                 if (sessionToken.isNotEmpty()) setRequestProperty("X-Token", sessionToken)
                 outputStream.use { it.write(ByteArray(0)) }
             }
-            connection.responseCode
+            succeeded = connection.responseCode in 200..299
         } catch (_: Exception) {
-            // The ESP32 must stop outputs itself if heartbeats disappear.
+            // ESP32 independently disables outputs when heartbeats expire.
         } finally {
             connection?.disconnect()
+            if (succeeded) {
+                heartbeatMisses = 0
+                heartbeatLossReported = false
+            } else {
+                heartbeatMisses += 1
+                if (heartbeatMisses >= 2 && !heartbeatLossReported) {
+                    heartbeatLossReported = true
+                    main.post { onHeartbeatLost?.invoke() }
+                }
+            }
         }
     }
 
@@ -339,7 +366,18 @@ private class InjectorApi {
 private fun InjectorRoot() {
     val context = LocalContext.current
     val api = remember { InjectorApi() }
-    DisposableEffect(api) { onDispose { api.close() } }
+    DisposableEffect(api) {
+        api.onHeartbeatLost = {
+            connected = false
+            phoneModeEnabled = false
+            message = "ارتباط Wi-Fi با دستگاه قطع شد؛ خروجی‌ها طبق محافظت Firmware باید خاموش شوند."
+            healthText = "Heartbeat دریافت نشد. شبکه INJECTOR-PRO را دوباره بررسی کن."
+        }
+        onDispose {
+            api.onHeartbeatLost = null
+            api.close()
+        }
+    }
 
     var tab by remember { mutableIntStateOf(0) }
     var selectedMode by remember { mutableStateOf(Mode.NORMAL) }
@@ -458,31 +496,53 @@ private fun InjectorRoot() {
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
-                    title = { Text(pageTitle, style = MaterialTheme.typography.titleLarge) },
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(13.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.13f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.38f))
+                            ) {
+                                Text("IP", modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp), color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.ExtraBold)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(pageTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("PRECISION INJECTOR SYSTEM", style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    },
                     actions = {
+                        StatusChip(connected = connected, phoneModeEnabled = phoneModeEnabled)
                         if (connected) TextButton(onClick = {
                             api.stop { ok, response ->
                                 message = if (ok) "توقف فوری تأیید شد." else "خطا در توقف: " + response
                             }
-                        }) { Text("توقف فوری", color = MaterialTheme.colorScheme.error) }
+                        }) { Text("STOP", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold) }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF070E16).copy(alpha = 0.96f))
                 )
             },
             bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("⌂") }, label = { Text("خانه") })
-                    NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("≡") }, label = { Text("برنامه‌ساز") })
-                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁") }, label = { Text("دستگاه") })
-                    NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("◉") }, label = { Text("کنترل زنده") })
-                    NavigationBarItem(selected = tab == 5, onClick = { tab = 5 }, icon = { Text("Ω") }, label = { Text("مقاومت") })
+                NavigationBar(containerColor = Color(0xFF0B1520), contentColor = MaterialTheme.colorScheme.onSurface, tonalElevation = 10.dp) {
+                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("⌂", style = MaterialTheme.typography.titleLarge) }, label = { Text("خانه") })
+                    NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("▤", style = MaterialTheme.typography.titleLarge) }, label = { Text("برنامه‌ساز") })
+                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⌁", style = MaterialTheme.typography.titleLarge) }, label = { Text("دستگاه") })
+                    NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("◉", style = MaterialTheme.typography.titleLarge) }, label = { Text("کنترل زنده") })
+                    NavigationBarItem(selected = tab == 5, onClick = { tab = 5 }, icon = { Text("Ω", style = MaterialTheme.typography.titleLarge) }, label = { Text("مقاومت") })
                 }
             }
         ) { padding ->
-            Box(Modifier.padding(padding)) {
+            Box(
+                Modifier.padding(padding).fillMaxSize().background(
+                    Brush.verticalGradient(listOf(Color(0xFF0B1722), Color(0xFF070E16), Color(0xFF09131D)))
+                )
+            ) {
             when (tab) {
                 0 -> HomeScreen(
                     connected = connected,
+                    phoneModeEnabled = phoneModeEnabled,
                     message = message,
                     onSelect = { selectedMode = it; tab = 1 }
                 )
@@ -725,50 +785,104 @@ private fun InjectorRoot() {
 }
 
 @Composable
-private fun HomeScreen(connected: Boolean, message: String, onSelect: (Mode) -> Unit) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(26.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun StatusChip(connected: Boolean, phoneModeEnabled: Boolean) {
+    val tint = if (connected) MaterialTheme.colorScheme.primary else Color(0xFFFF8495)
+    val label = when {
+        !connected -> "آفلاین"
+        phoneModeEnabled -> "Smart"
+        else -> "Wi-Fi"
+    }
+    Surface(shape = RoundedCornerShape(50), color = tint.copy(alpha = 0.12f), border = BorderStroke(1.dp, tint.copy(alpha = 0.34f))) {
+        Row(Modifier.padding(horizontal = 9.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text("●", color = tint, style = MaterialTheme.typography.labelSmall)
+            Text(label, color = tint, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun PageIntro(eyebrow: String, title: String, subtitle: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(bottom = 2.dp)) {
+        Text(eyebrow.uppercase(Locale.ROOT), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+        Text(title, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Bold)
+        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun RowScope.MetricTile(label: String, value: String) {
+    Surface(modifier = Modifier.weight(1f), color = Color.White.copy(alpha = 0.055f), shape = RoundedCornerShape(15.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))) {
+        Column(Modifier.padding(horizontal = 11.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(value, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(connected: Boolean, phoneModeEnabled: Boolean, message: String, onSelect: (Mode) -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(17.dp)) {
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(
+            Brush.linearGradient(listOf(Color(0xFF153D45), Color(0xFF142A41), Color(0xFF18243A)))
+        ).padding(20.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("سامانه هوشمند سرویس انژکتور", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
-                        Text("کنترل و عیب‌یابی دقیق", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("PRECISION SERVICE PLATFORM", style = MaterialTheme.typography.labelSmall, color = Color(0xFF8FEAD8), fontWeight = FontWeight.Bold)
+                        Text("کارگاه هوشمند انژکتور", style = MaterialTheme.typography.headlineSmall, color = Color.White, fontWeight = FontWeight.ExtraBold)
+                        Text("کنترل، شستشو و ارزیابی چهار کانال", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD1E6EA))
                     }
-                    Surface(shape = RoundedCornerShape(50), color = if (connected) Color(0xFF123D35) else Color(0xFF40212A)) {
-                        Text(if (connected) "● متصل" else "● آفلاین", modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            color = if (connected) Color(0xFF56E0C0) else Color(0xFFFF8495), style = MaterialTheme.typography.labelMedium)
+                    Surface(shape = RoundedCornerShape(18.dp), color = Color.White.copy(alpha = 0.10f), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))) {
+                        Text("IP", modifier = Modifier.padding(horizontal = 15.dp, vertical = 13.dp), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black)
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                Text(if (connected) "ارتباط Wi-Fi با دستگاه برقرار است." else "برای شروع، گوشی را به شبکه INJECTOR-PRO وصل کن.",
-                    style = MaterialTheme.typography.bodyMedium)
-                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                HorizontalDivider(color = Color.White.copy(alpha = 0.16f))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile("کانال مستقل", "۰۴")
+                    MetricTile("عملیات اصلی", "۰۴")
+                    MetricTile("ارتباط", "Wi-Fi")
+                }
+                StatusChip(connected, phoneModeEnabled)
             }
         }
-        Text("عملیات دستگاه", style = MaterialTheme.typography.headlineSmall)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("مرکز عملیات", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("یک حالت را انتخاب کن تا وارد پنل اختصاصی آن شوی.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Mode.entries.forEachIndexed { index, mode ->
             val symbol = when (mode) { Mode.NORMAL -> "✦"; Mode.MANUAL -> "⌁"; Mode.FLOW -> "◉"; Mode.LEAK -> "◌" }
+            val accent = when (mode) {
+                Mode.NORMAL -> Color(0xFF55E6C2)
+                Mode.MANUAL -> Color(0xFF8DAEFF)
+                Mode.FLOW -> Color(0xFFFFC078)
+                Mode.LEAK -> Color(0xFFFF8FA3)
+            }
             Card(onClick = { onSelect(mode) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                        Text(symbol, modifier = Modifier.padding(horizontal = 17.dp, vertical = 13.dp),
-                            style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF101D29)), border = BorderStroke(1.dp, accent.copy(alpha = 0.20f))) {
+                Row(Modifier.fillMaxWidth().padding(17.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Surface(shape = RoundedCornerShape(17.dp), color = accent.copy(alpha = 0.12f)) {
+                        Text(symbol, modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp), style = MaterialTheme.typography.headlineSmall, color = accent)
                     }
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(mode.title, style = MaterialTheme.typography.titleLarge)
-                        Text(mode.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("۰" + (index + 1) + "  /  " + mode.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(mode.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text("‹", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+                    Text("‹", style = MaterialTheme.typography.headlineMedium, color = accent)
                 }
             }
         }
-        Text("در حالت Smart، قطع ارتباط گوشی باید باعث خاموشی خروجی‌های دستگاه شود.",
-            style = MaterialTheme.typography.bodySmall)
+        Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f))) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("وضعیت ارتباط", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(if (connected) "ارتباط Wi-Fi با دستگاه برقرار است." else "گوشی را به شبکه INJECTOR-PRO متصل کن و از زبانه دستگاه، وضعیت را بررسی کن.", style = MaterialTheme.typography.bodySmall)
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Text("حفاظت Smart: با از دست رفتن Heartbeat، Firmware باید خروجی‌ها را مستقل از اپ خاموش کند.",
+            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -802,7 +916,7 @@ private fun ModeScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(mode.description, style = MaterialTheme.typography.titleMedium)
+        PageIntro("OPERATIONS / " + mode.key, mode.title, mode.description)
         when (mode) {
             Mode.NORMAL -> {
                 Text("پروفایل شامل ۱۲ مرحله پالس انژکتور است؛ هر مرحله ۲۰ ثانیه. پمپ از کنترل مستقل دستگاه فرمان می‌گیرد.")
@@ -919,18 +1033,19 @@ private fun ProgramEditor(
     onRun: () -> Unit,
     message: String
 ) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text("مدیریت برنامه‌های شستشو", style = MaterialTheme.typography.titleLarge)
-        Text("چهار حافظه مستقل برای ساخت و ذخیره برنامه‌های دلخواه؛ هر برنامه حداکثر ۲۰ مرحله.")
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PageIntro("PROGRAM STUDIO / BUILDER", "استودیو برنامه‌ساز", "چهار حافظه مستقل؛ هر برنامه تا ۲۰ مرحله قابل ویرایش و ارسال")
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.24f))) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text("الگوهای آماده", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text("برنامه‌ها به‌صورت داده در گوشی ذخیره می‌شوند و پس از اعتبارسنجی به حافظه ESP32 ارسال خواهند شد.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             (0..3).forEach { slot ->
                 FilterChip(selected = selectedSlot == slot, onClick = { onSlotChange(slot) }, label = { Text("برنامه " + (slot + 1)) })
             }
         }
-        Text("الگوهای آماده")
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(onClick = {
                 stages.clear()
@@ -1029,11 +1144,9 @@ private fun ResistanceScreen(
     onStart: () -> Unit,
     onCancel: () -> Unit
 ) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        PageIntro("DIAGNOSTICS / ELECTRICAL", "تست مقاومت انژکتورها", "اندازه‌گیری مستقل چهار کانال و نمایش وضعیت هر انژکتور")
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f))) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("تست مقاومت چهار انژکتور", style = MaterialTheme.typography.titleLarge)
                 Text("روش نسخه ۵: اندازه‌گیری جداگانه هر کانال، بدون فعال‌کردن ریل مثبت انژکتورها.")
@@ -1106,13 +1219,16 @@ private fun DeviceScreen(
     onDisconnect: () -> Unit,
     onStop: () -> Unit
 ) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text("۱. از تنظیمات Wi-Fi گوشی به شبکه INJECTOR-PRO وصل شو.")
-        Text("۲. روی دستگاه کلید OK را ۱۰ ثانیه نگه دار تا Phone Mode فعال شود.")
-        Text("۳. رمز روی OLED نمایش داده می‌شود؛ سپس «بررسی اتصال» را بزن.")
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PageIntro("DEVICE / CONNECTION", "اتصال به دستگاه", "اتصال محلی برای کنترل و دریافت وضعیت ESP32")
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.24f))) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("مراحل برقراری ارتباط", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("۱. از تنظیمات Wi-Fi گوشی به شبکه INJECTOR-PRO وصل شو.")
+                Text("۲. کلید OK دستگاه را ۱۰ ثانیه نگه دار تا Phone Mode فعال شود.")
+                Text("۳. رمز روی OLED نمایش داده می‌شود؛ سپس بررسی اتصال را بزن.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         NumberInput("IP دستگاه", ip, onIp)
         Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) { Text("بررسی اتصال") }
         Text(if (!connected) "وضعیت شبکه: قطع" else if (phoneModeEnabled) "وضعیت: متصل و Phone Mode فعال" else "وضعیت: Wi-Fi متصل؛ Phone Mode هنوز فعال نیست")
@@ -1156,9 +1272,9 @@ private fun LiveControlScreen(
     val value = when (selected) { "rpm" -> rpm; "pulse" -> pulse; else -> pump }
     val low = when (selected) { "rpm" -> 300f; "pulse" -> 500f; else -> 0f }
     val high = when (selected) { "rpm" -> 6500f; "pulse" -> 20000f; else -> 100f }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("کنترل زنده", style = MaterialTheme.typography.titleLarge)
-        Text("پارامتر را انتخاب کن و مقدار آن را با ولوم لمسی تغییر بده.")
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        PageIntro("LIVE CONTROL / SMART", "کنترل زنده", "تنظیم پارامترهای جاری در محدوده مجاز Firmware")
+        Text("پارامتر را انتخاب کن و مقدار آن را با کنترل لمسی تغییر بده.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(selected == "rpm", { selected = "rpm" }, label = { Text("RPM") })
             FilterChip(selected == "pulse", { selected = "pulse" }, label = { Text("عرض پالس") })
