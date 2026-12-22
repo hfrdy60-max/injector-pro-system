@@ -1,6 +1,7 @@
 #if UNITY_EDITOR
 using UnityEditor;
 using UnityEditor.Build.Reporting;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using System.IO;
 
@@ -19,7 +20,7 @@ public static class DriveGameAndroidBuilder
         PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
         PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
-        PlayerSettings.Android.minSdkVersion = Android最低Sdk();
+        PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel23;
         PlayerSettings.stripEngineCode = true;
         PlayerSettings.runInBackground = true;
 
@@ -42,11 +43,6 @@ public static class DriveGameAndroidBuilder
         if (report.summary.result != BuildResult.Succeeded)
             throw new System.Exception("Android build failed: " + report.summary.result + " errors=" + report.summary.totalErrors);
         Debug.Log("APK created: " + Path.GetFullPath(output) + " size=" + report.summary.totalSize);
-    }
-
-    private static AndroidSdkVersions Android最低Sdk()
-    {
-        return AndroidSdkVersions.AndroidApiLevel23;
     }
 }
 #endif
