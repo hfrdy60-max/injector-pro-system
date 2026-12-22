@@ -1,4 +1,4 @@
-package com.frdy60.injectorpro
+package com.hfrdy60.injectorpro
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
