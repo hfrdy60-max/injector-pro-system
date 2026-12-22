@@ -994,9 +994,8 @@ private fun ProgramEditor(
                                 onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
                             }, Modifier.weight(1f))
                         }
-                        NumberInput("PWM پمپ (%)", stage.pumpPct.toString(), {
-                            onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
-                        })
+                        Text("PWM پمپ مستقل از مرحله‌ها کنترل می‌شود؛ برای تغییر زنده از صفحه کنترل زنده استفاده کن.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                         NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
                             onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
                         })
