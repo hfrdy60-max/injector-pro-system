@@ -1034,7 +1034,7 @@ static void engineHandleMailbox(uint64_t nowUs) {
   if (doAck && eState == RUN_FAULT && !estopActive) { eState = RUN_IDLE; eEvent = EV_NONE; }
 
   if (doResistanceCancel && resistanceBusy) resistanceFinish(false);
-  if (doResistanceStart && eState != RUN_ACTIVE && eState != RUN_FAULT &&
+  if (doResistanceStart && !doStop && eState != RUN_ACTIVE && eState != RUN_FAULT &&
       !resistanceBusy && pumpApplied == 0 && pumpTarget == 0 && !railOn) {
     resistanceStartInternal(resistancePhone);
   }
