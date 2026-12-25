@@ -758,7 +758,7 @@ private fun ProgramEditor(
                     ?: throw IllegalStateException("فایل قابل‌خواندن نیست.")
                 val fileContent = input.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 onImportJson(fileContent)
-                localMessage = "محتوای فایل خوانده شد."
+                localMessage = ""
             } catch (e: Exception) {
                 localMessage = "بازکردن فایل ناموفق بود: " + (e.message ?: "خطای فایل")
             }
@@ -880,8 +880,8 @@ private fun ProgramEditor(
                                 onClick = {
                                     onChange(index, stage.copy(
                                         type = 2,
-                                        rpm = stage.rpm.coerceIn(300, 6500).takeIf { it > 0 } ?: 1200,
-                                        pulseUs = stage.pulseUs.coerceIn(500, 20000).takeIf { it > 0 } ?: 3000,
+                                        rpm = stage.rpm.takeIf { it in 300..6500 } ?: 1200,
+                                        pulseUs = stage.pulseUs.takeIf { it in 500..20000 } ?: 3000,
                                         mask = stage.mask.takeIf { it in 1..15 } ?: 15
                                     ))
                                 },
