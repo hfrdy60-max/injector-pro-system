@@ -2,7 +2,7 @@ name: Android debug build
 
 on:
   push:
-    branches: [main]
+    branches: [main, app-program-editor]
     paths:
       - "android/**"
       - ".github/workflows/android-build.yml"
