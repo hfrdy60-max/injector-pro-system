@@ -1,11 +1,16 @@
 package com.hfrdy60.injectorpro
 
 import android.os.Bundle
+import android.content.ClipData
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -15,6 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -100,6 +109,128 @@ private fun saveStages(context: android.content.Context, stages: List<UiStage>) 
     }
     context.getSharedPreferences("injector_pro", 0)
         .edit().putString("normal_steps", array.toString()).apply()
+}
+
+
+
+private fun loadProgramName(context: android.content.Context): String =
+    context.getSharedPreferences("injector_pro", 0)
+        .getString("normal_program_name", "برنامه معمولی") ?: "برنامه معمولی"
+
+private fun saveProgramName(context: android.content.Context, name: String) {
+    context.getSharedPreferences("injector_pro", 0)
+        .edit().putString("normal_program_name", name.trim().take(40)).apply()
+}
+
+private data class ImportedProgram(val name: String, val stages: List<UiStage>)
+
+private fun exportProgramJson(name: String, stages: List<UiStage>): String {
+    val stageArray = JSONArray()
+    stages.forEach { stage ->
+        val item = JSONObject()
+        item.put("type", when (stage.type) {
+            1 -> "pump"
+            3 -> "wait"
+            else -> "injector"
+        })
+        item.put("duration_s", stage.seconds)
+        item.put("pump_pct", if (stage.type == 3) 0 else stage.pumpPct)
+        if (stage.type == 2) {
+            item.put("rpm", stage.rpm)
+            item.put("pulse_us", stage.pulseUs)
+            item.put("mask", stage.mask)
+            val injectors = JSONArray()
+            (1..4).forEach { channel ->
+                if ((stage.mask and (1 shl (channel - 1))) != 0) injectors.put(channel)
+            }
+            item.put("injectors", injectors)
+            item.put("pulse_count", stage.pulseCount)
+        }
+        stageArray.put(item)
+    }
+    return JSONObject().apply {
+        put("format", "injector-pro-program")
+        put("schema_version", 1)
+        put("name", name.trim().ifBlank { "برنامه شستشو" }.take(40))
+        put("stage_count", stages.size)
+        put("stages", stageArray)
+    }.toString(2)
+}
+
+private fun parseProgramJson(raw: String): ImportedProgram {
+    require(raw.isNotBlank()) { "فایل خالی است." }
+    require(raw.length <= 256_000) { "حجم فایل بیش از حد مجاز است." }
+    val source = raw.trim()
+    val resultName: String
+    val array: JSONArray
+    val legacyArray = source.startsWith("[")
+    if (legacyArray) {
+        resultName = "برنامه واردشده"
+        array = JSONArray(source)
+    } else {
+        val root = JSONObject(source)
+        val format = root.optString("format", "")
+        require(format.isBlank() || format == "injector-pro-program") {
+            "قالب فایل مربوط به برنامه INJECTOR PRO نیست."
+        }
+        val version = root.optInt("schema_version", root.optInt("version", 1))
+        require(version == 1) { "نسخه قالب فایل پشتیبانی نمی‌شود: " + version }
+        resultName = root.optString("name", "برنامه واردشده")
+            .trim().ifBlank { "برنامه واردشده" }.take(40)
+        array = root.optJSONArray("stages")
+            ?: throw IllegalArgumentException("بخش stages در فایل پیدا نشد.")
+    }
+
+    require(array.length() in 1..20) { "تعداد مراحل باید بین ۱ تا ۲۰ باشد." }
+    val parsed = (0 until array.length()).map { index ->
+        val item = array.getJSONObject(index)
+        val rawType = item.opt("type")
+        val type = when (rawType) {
+            is Number -> rawType.toInt()
+            else -> when (rawType?.toString()?.lowercase(Locale.US)) {
+                "pump", "pump_only" -> 1
+                "injector", "pulse", "injector_pulse" -> 2
+                "wait", "pause", "delay" -> 3
+                else -> if (legacyArray) 2 else 0
+            }
+        }
+        require(type in 1..3) { "نوع مرحله " + (index + 1) + " معتبر نیست." }
+
+        val seconds = if (item.has("duration_s")) item.optInt("duration_s", -1)
+                      else item.optInt("seconds", -1)
+        require(seconds in 1..900) { "زمان مرحله " + (index + 1) + " باید ۱ تا ۹۰۰ ثانیه باشد." }
+
+        val pump = if (item.has("pump_pct")) item.optInt("pump_pct", -1)
+                   else item.optInt("pump", if (type == 3) 0 else 50)
+        require(pump in 0..100) { "درصد پمپ مرحله " + (index + 1) + " باید ۰ تا ۱۰۰ باشد." }
+
+        when (type) {
+            1 -> UiStage(0, 0, seconds, pump, 0, 1, 0)
+            3 -> UiStage(0, 0, seconds, 0, 0, 3, 0)
+            else -> {
+                val rpm = item.optInt("rpm", -1)
+                val pulse = if (item.has("pulse_us")) item.optInt("pulse_us", -1)
+                            else item.optInt("pulse", -1)
+                var mask = item.optInt("mask", 15)
+                val injectorArray = item.optJSONArray("injectors")
+                if (injectorArray != null) {
+                    mask = 0
+                    for (n in 0 until injectorArray.length()) {
+                        val channel = injectorArray.optInt(n, -1)
+                        require(channel in 1..4) { "شماره انژکتور در مرحله " + (index + 1) + " باید ۱ تا ۴ باشد." }
+                        mask = mask or (1 shl (channel - 1))
+                    }
+                }
+                val pulseCount = item.optInt("pulse_count", 0)
+                require(rpm in 300..6500) { "RPM مرحله " + (index + 1) + " باید ۳۰۰ تا ۶۵۰۰ باشد." }
+                require(pulse in 500..20000) { "عرض پالس مرحله " + (index + 1) + " باید ۵۰۰ تا ۲۰۰۰۰ باشد." }
+                require(mask in 1..15) { "حداقل یک انژکتور در مرحله " + (index + 1) + " باید انتخاب شود." }
+                require(pulseCount in 0..100000) { "تعداد پالس مرحله " + (index + 1) + " معتبر نیست." }
+                UiStage(rpm, pulse, seconds, pump, mask, 2, pulseCount)
+            }
+        }
+    }
+    return ImportedProgram(resultName, parsed)
 }
 
 private class InjectorApi {
@@ -241,6 +372,7 @@ private fun InjectorRoot() {
     val normalStages = remember {
         mutableStateListOf<UiStage>().apply { addAll(loadStages(context)) }
     }
+    var programName by remember { mutableStateOf(loadProgramName(context)) }
 
     var manualRpm by remember { mutableStateOf("1500") }
     var manualPulse by remember { mutableStateOf("3000") }
@@ -341,6 +473,8 @@ private fun InjectorRoot() {
                 )
                 2 -> ProgramEditor(
                     stages = normalStages,
+                    programName = programName,
+                    onProgramName = { programName = it.take(40) },
                     onChange = { index, updated -> normalStages[index] = updated },
                     onAdd = { if (normalStages.size < 20) normalStages.add(UiStage(1200, 3000, 20)) },
                     onRemove = { index -> if (normalStages.size > 1) normalStages.removeAt(index) },
@@ -353,7 +487,19 @@ private fun InjectorRoot() {
                     },
                     onSave = {
                         saveStages(context, normalStages)
-                        message = "برنامه روی گوشی ذخیره شد."
+                        saveProgramName(context, programName)
+                        message = "برنامه «" + programName + "» روی گوشی ذخیره شد."
+                    },
+                    onImportJson = { raw ->
+                        try {
+                            val imported = parseProgramJson(raw)
+                            normalStages.clear()
+                            normalStages.addAll(imported.stages)
+                            programName = imported.name
+                            message = "برنامه وارد شد. برای نگهداری، «ذخیره روی گوشی» را بزن."
+                        } catch (e: Exception) {
+                            message = "فایل/کد قابل‌خواندن نیست: " + (e.message ?: "ساختار نامعتبر")
+                        }
                     },
                     onUpload = {
                         if (!connected) message = "ابتدا دستگاه را متصل کن."
@@ -500,7 +646,7 @@ private fun ModeScreen(
                 }, modifier = Modifier.fillMaxWidth()) { Text("شروع آزمون دبی ۶۰ ثانیه‌ای") }
                 Text("پس از پایان آزمون، حجم جمع‌شده هر انژکتور را بر حسب mL وارد کن.")
                 flowVolumes.forEachIndexed { index, value ->
-                    NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value, { flowVolumes[index] = it })
+                    NumberInput("حجم انژکتور " + (index + 1) + " (mL)", value, { flowVolumes[index] = it }, decimal = true)
                 }
                 if (flowSpread != null) {
                     Text("اختلاف بیشینه تا کمینه نسبت به میانگین: " +
@@ -524,12 +670,12 @@ private fun ModeScreen(
             }
             Mode.LEAK -> {
                 Text("فشار را با گیج مکانیکی و به‌صورت ایمن برقرار کن. سنسور فشار نداریم؛ پمپ و انژکتورها در بازه نگهداری خاموش هستند.")
-                NumberInput("قرائت اول گیج (bar)", leakP1, onLeakP1)
+                NumberInput("قرائت اول گیج (bar)", leakP1, onLeakP1, decimal = true)
                 Button(onClick = onStartLeakTimer, enabled = !leakTimer, modifier = Modifier.fillMaxWidth()) {
                     Text(if (leakTimer) "در حال انتظار..." else "ثبت قرائت اول و شروع ۶۰ ثانیه")
                 }
                 if (leakTimer) Text("زمان باقی‌مانده: " + leakRemaining + " ثانیه؛ خروجی‌ها خاموش هستند.")
-                NumberInput("قرائت دوم گیج (bar)", leakP2, onLeakP2)
+                NumberInput("قرائت دوم گیج (bar)", leakP2, onLeakP2, decimal = true)
                 val p1 = leakP1.toDoubleOrNull()
                 val p2 = leakP2.toDoubleOrNull()
                 if (!leakTimer && p1 != null && p2 != null) {
@@ -570,82 +716,293 @@ private fun ModeScreen(
 @Composable
 private fun ProgramEditor(
     stages: MutableList<UiStage>,
+    programName: String,
+    onProgramName: (String) -> Unit,
     onChange: (Int, UiStage) -> Unit,
     onAdd: () -> Unit,
     onRemove: (Int) -> Unit,
     onMove: (Int, Int) -> Unit,
     onSave: () -> Unit,
+    onImportJson: (String) -> Unit,
     onUpload: () -> Unit,
     message: String
 ) {
+    val context = LocalContext.current
+    var expandedStage by remember { mutableIntStateOf(0) }
+    var showCodeDialog by remember { mutableStateOf(false) }
+    var codeDraft by remember { mutableStateOf("") }
+    var localMessage by remember { mutableStateOf("") }
+
+    val createFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val fileContent = exportProgramJson(programName, stages)
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("امکان نوشتن فایل وجود ندارد.")
+                output.bufferedWriter(Charsets.UTF_8).use { it.write(fileContent) }
+                localMessage = "فایل برنامه با موفقیت ذخیره شد."
+            } catch (e: Exception) {
+                localMessage = "ذخیره فایل ناموفق بود: " + (e.message ?: "خطای فایل")
+            }
+        }
+    }
+
+    val openFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("فایل قابل‌خواندن نیست.")
+                val fileContent = input.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                onImportJson(fileContent)
+                localMessage = "محتوای فایل خوانده شد."
+            } catch (e: Exception) {
+                localMessage = "بازکردن فایل ناموفق بود: " + (e.message ?: "خطای فایل")
+            }
+        }
+    }
+
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    val exportedCode = exportProgramJson(programName, stages)
+
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("برنامه معمولی", style = MaterialTheme.typography.titleLarge)
-        Text("ترتیب مراحل را تغییر بده، مرحله اضافه یا حذف کن و نوع هر مرحله را انتخاب کن. حداکثر ۲۰ مرحله.")
+        Text("برنامه‌ساز شستشو", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "هر مرحله را باز کن و فقط پارامترهای همان مرحله را تغییر بده. حداکثر ۲۰ مرحله.",
+            style = MaterialTheme.typography.bodySmall
+        )
+
+        OutlinedTextField(
+            value = programName,
+            onValueChange = onProgramName,
+            label = { Text("نام برنامه") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("ورود و خروج برنامه", style = MaterialTheme.typography.titleSmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { openFileLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("بازکردن فایل") }
+                    OutlinedButton(
+                        onClick = {
+                            codeDraft = ""
+                            showCodeDialog = true
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("واردکردن کد") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val fileName = programName
+                                .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                                .take(32).ifBlank { "injector-pro-program" } + ".ipro.json"
+                            createFileLauncher.launch(fileName)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("ذخیره فایل") }
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("INJECTOR PRO program", exportedCode))
+                            localMessage = "کد JSON کپی شد."
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("کپی کد") }
+                }
+                Text(
+                    "قالب فایل: JSON با پسوند .ipro.json؛ فایل را می‌توان از حافظه گوشی باز کرد.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("مراحل برنامه", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text(stages.size.toString() + " از ۲۰", style = MaterialTheme.typography.bodySmall)
+        }
+
         stages.forEachIndexed { index, stage ->
+            val summary = when (stage.type) {
+                1 -> "پمپ تنها • " + stage.seconds + " ثانیه • PWM " + stage.pumpPct + "%"
+                3 -> "مکث • " + stage.seconds + " ثانیه"
+                else -> stage.rpm.toString() + " RPM • " + stage.pulseUs + " µs • " + stage.seconds + " ثانیه"
+            }
             Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("مرحله " + (index + 1), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        OutlinedButton(onClick = { onMove(index, -1) }, enabled = index > 0) { Text("↑") }
-                        Spacer(Modifier.width(4.dp))
-                        OutlinedButton(onClick = { onMove(index, 1) }, enabled = index < stages.lastIndex) { Text("↓") }
-                        Spacer(Modifier.width(4.dp))
-                        OutlinedButton(onClick = { onRemove(index) }, enabled = stages.size > 1) { Text("حذف") }
-                    }
-                    val typeLabel = when (stage.type) {
-                        1 -> "پمپ تنها"
-                        3 -> "مکث"
-                        else -> "پالس انژکتور"
-                    }
-                    OutlinedButton(onClick = {
-                        val nextType = when (stage.type) { 1 -> 2; 2 -> 3; else -> 1 }
-                        val nextStage = when (nextType) {
-                            1 -> stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 50, pulseCount = 0)
-                            2 -> stage.copy(type = 2, rpm = 1200, pulseUs = 3000, mask = 15, pumpPct = 50, pulseCount = 0)
-                            else -> stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0, pulseCount = 0)
+                        Column(
+                            Modifier.weight(1f).clickable {
+                                expandedStage = if (expandedStage == index) -1 else index
+                            }
+                        ) {
+                            Text("مرحله " + (index + 1), style = MaterialTheme.typography.titleMedium)
+                            Text(summary, style = MaterialTheme.typography.bodySmall)
                         }
-                        onChange(index, nextStage)
-                    }) { Text("نوع مرحله: " + typeLabel + "  (تغییر)") }
-                    NumberInput("زمان ثانیه", stage.seconds.toString(), {
-                        onChange(index, stage.copy(seconds = (it.toIntOrNull() ?: stage.seconds).coerceIn(1, 900)))
-                    })
-                    if (stage.type == 2) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            NumberInput("RPM", stage.rpm.toString(), {
-                                onChange(index, stage.copy(rpm = (it.toIntOrNull() ?: stage.rpm).coerceIn(300, 6500)))
-                            }, Modifier.weight(1f))
-                            NumberInput("پالس µs", stage.pulseUs.toString(), {
-                                onChange(index, stage.copy(pulseUs = (it.toIntOrNull() ?: stage.pulseUs).coerceIn(500, 20000)))
-                            }, Modifier.weight(1f))
+                        TextButton(onClick = {
+                            if (index > 0) {
+                                onMove(index, -1)
+                                expandedStage = index - 1
+                            }
+                        }, enabled = index > 0) { Text("بالا") }
+                        TextButton(onClick = {
+                            if (index < stages.lastIndex) {
+                                onMove(index, 1)
+                                expandedStage = index + 1
+                            }
+                        }, enabled = index < stages.lastIndex) { Text("پایین") }
+                        TextButton(onClick = {
+                            onRemove(index)
+                            expandedStage = if (stages.size <= 1) 0 else (index - 1).coerceAtLeast(0)
+                        }, enabled = stages.size > 1) { Text("حذف") }
+                    }
+
+                    if (expandedStage == index) {
+                        Text("نوع مرحله", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            FilterChip(
+                                selected = stage.type == 1,
+                                onClick = { onChange(index, stage.copy(type = 1, rpm = 0, pulseUs = 0, mask = 0, pulseCount = 0)) },
+                                label = { Text("پمپ") }
+                            )
+                            FilterChip(
+                                selected = stage.type == 2,
+                                onClick = {
+                                    onChange(index, stage.copy(
+                                        type = 2,
+                                        rpm = stage.rpm.coerceIn(300, 6500).takeIf { it > 0 } ?: 1200,
+                                        pulseUs = stage.pulseUs.coerceIn(500, 20000).takeIf { it > 0 } ?: 3000,
+                                        mask = stage.mask.takeIf { it in 1..15 } ?: 15
+                                    ))
+                                },
+                                label = { Text("پالس") }
+                            )
+                            FilterChip(
+                                selected = stage.type == 3,
+                                onClick = { onChange(index, stage.copy(type = 3, rpm = 0, pulseUs = 0, mask = 0, pumpPct = 0, pulseCount = 0)) },
+                                label = { Text("مکث") }
+                            )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            NumberInput("PWM ٪", stage.pumpPct.toString(), {
+
+                        NumberInput("مدت مرحله (ثانیه)", stage.seconds.toString(), {
+                            onChange(index, stage.copy(seconds = (it.toIntOrNull() ?: stage.seconds).coerceIn(1, 900)))
+                        })
+
+                        if (stage.type == 1) {
+                            NumberInput("توان پمپ (درصد)", stage.pumpPct.toString(), {
                                 onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
-                            }, Modifier.weight(1f))
-                            NumberInput("کانال‌ها 1..15", stage.mask.toString(), {
-                                onChange(index, stage.copy(mask = (it.toIntOrNull() ?: stage.mask).coerceIn(1, 15)))
-                            }, Modifier.weight(1f))
+                            })
+                        } else if (stage.type == 2) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                NumberInput("دور موتور (RPM)", stage.rpm.toString(), {
+                                    onChange(index, stage.copy(rpm = (it.toIntOrNull() ?: stage.rpm).coerceIn(300, 6500)))
+                                }, Modifier.weight(1f))
+                                NumberInput("عرض پالس (µs)", stage.pulseUs.toString(), {
+                                    onChange(index, stage.copy(pulseUs = (it.toIntOrNull() ?: stage.pulseUs).coerceIn(500, 20000)))
+                                }, Modifier.weight(1f))
+                            }
+                            NumberInput("توان پمپ (درصد)", stage.pumpPct.toString(), {
+                                onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
+                            })
+                            Text("انژکتورهای فعال", style = MaterialTheme.typography.labelLarge)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                (1..4).forEach { channel ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = (stage.mask and (1 shl (channel - 1))) != 0,
+                                            onCheckedChange = { checked ->
+                                                val bit = 1 shl (channel - 1)
+                                                val nextMask = if (checked) stage.mask or bit else stage.mask and bit.inv()
+                                                if (nextMask != 0) onChange(index, stage.copy(mask = nextMask))
+                                            },
+                                            modifier = Modifier.size(36.dp)
+                                        )
+                                        Text(channel.toString(), style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                            NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
+                                onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
+                            })
                         }
-                        NumberInput("تعداد پالس (۰ = پیوسته)", stage.pulseCount.toString(), {
-                            onChange(index, stage.copy(pulseCount = (it.toIntOrNull() ?: stage.pulseCount).coerceIn(0, 100000)))
-                        })
-                    } else if (stage.type == 1) {
-                        NumberInput("PWM پمپ ٪", stage.pumpPct.toString(), {
-                            onChange(index, stage.copy(pumpPct = (it.toIntOrNull() ?: stage.pumpPct).coerceIn(0, 100)))
-                        })
                     }
                 }
             }
         }
-        OutlinedButton(onClick = onAdd, enabled = stages.size < 20, modifier = Modifier.fillMaxWidth()) {
-            Text("افزودن مرحله")
-        }
-        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره روی گوشی") }
+
+        OutlinedButton(
+            onClick = {
+                onAdd()
+                expandedStage = stages.size
+            },
+            enabled = stages.size < 20,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("افزودن مرحله جدید") }
+
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیره در اپلیکیشن") }
         Button(onClick = onUpload, modifier = Modifier.fillMaxWidth()) { Text("ارسال برنامه به ESP32") }
-        Text(message, style = MaterialTheme.typography.bodySmall)
+
+        if (localMessage.isNotBlank()) Text(localMessage, style = MaterialTheme.typography.bodySmall)
+        if (message.isNotBlank()) {
+            Card(Modifier.fillMaxWidth()) {
+                Text(message, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+
+    if (showCodeDialog) {
+        AlertDialog(
+            onDismissRequest = { showCodeDialog = false },
+            title = { Text("واردکردن کد برنامه") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            codeDraft = if (clipboard.hasPrimaryClip()) {
+                                clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: ""
+                            } else ""
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("چسباندن از حافظه") }
+                    OutlinedTextField(
+                        value = codeDraft,
+                        onValueChange = { codeDraft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 7,
+                        maxLines = 12,
+                        label = { Text("کد JSON برنامه") },
+                        textStyle = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            textDirection = TextDirection.Ltr,
+                            textAlign = TextAlign.Start
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onImportJson(codeDraft)
+                    showCodeDialog = false
+                }) { Text("بارگذاری برنامه") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCodeDialog = false }) { Text("انصراف") }
+            }
+        )
     }
 }
 
@@ -685,14 +1042,40 @@ private fun NumberInput(
     label: String,
     value: String,
     onValue: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    decimal: Boolean = false
 ) {
     OutlinedTextField(
         value = value,
-        onValueChange = { new -> onValue(new.filter { it.isDigit() || it == '.' }) },
+        onValueChange = { new ->
+            val digitNormalized = new.map { char ->
+                when (char) {
+                    '۰' -> '0'; '۱' -> '1'; '۲' -> '2'; '۳' -> '3'; '۴' -> '4'
+                    '۵' -> '5'; '۶' -> '6'; '۷' -> '7'; '۸' -> '8'; '۹' -> '9'
+                    '٠' -> '0'; '١' -> '1'; '٢' -> '2'; '٣' -> '3'; '٤' -> '4'
+                    '٥' -> '5'; '٦' -> '6'; '٧' -> '7'; '٨' -> '8'; '٩' -> '9'
+                    else -> char
+                }
+            }.joinToString("")
+            val filtered = digitNormalized.filter { it in '0'..'9' || (decimal && it == '.') }
+            val normalized = if (decimal) {
+                val firstDot = filtered.indexOf('.')
+                if (firstDot < 0) filtered else {
+                    filtered.substring(0, firstDot + 1) +
+                        filtered.substring(firstDot + 1).replace(".", "")
+                }
+            } else filtered
+            onValue(normalized)
+        },
         label = { Text(label) },
         singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (decimal) KeyboardType.Decimal else KeyboardType.Number
+        ),
+        textStyle = TextStyle(
+            textDirection = TextDirection.Ltr,
+            textAlign = TextAlign.Start
+        ),
         modifier = modifier.fillMaxWidth()
     )
 }
