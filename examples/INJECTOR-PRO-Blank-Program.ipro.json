@@ -1,0 +1,13 @@
+{
+  "format": "injector-pro-program",
+  "schema_version": 1,
+  "name": "قالب خالی",
+  "stage_count": 1,
+  "stages": [
+    {
+      "type": "wait",
+      "duration_s": 1,
+      "pump_pct": 0
+    }
+  ]
+}
