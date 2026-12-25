@@ -160,7 +160,14 @@ private fun exportProgramJson(name: String, stages: List<UiStage>): String {
 private fun parseProgramJson(raw: String): ImportedProgram {
     require(raw.isNotBlank()) { "فایل خالی است." }
     require(raw.length <= 256_000) { "حجم فایل بیش از حد مجاز است." }
-    val source = raw.trim()
+    var source = raw.trim().removePrefix("\uFEFF").trim()
+    if (source.startsWith("```")) {
+        val firstLineEnd = source.indexOf('\n')
+        require(firstLineEnd >= 0) { "قالب کد ناقص است." }
+        source = source.substring(firstLineEnd + 1)
+        val closingFence = source.lastIndexOf("```")
+        if (closingFence >= 0) source = source.substring(0, closingFence).trim()
+    }
     val resultName: String
     val array: JSONArray
     val legacyArray = source.startsWith("[")
