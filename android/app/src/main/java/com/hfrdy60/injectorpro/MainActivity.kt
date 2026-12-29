@@ -240,6 +240,46 @@ private fun parseProgramJson(raw: String): ImportedProgram {
     return ImportedProgram(resultName, parsed)
 }
 
+private fun deviceErrorText(response: String): String {
+    val jsonStart = response.indexOf('{')
+    val error = if (jsonStart >= 0) {
+        try { JSONObject(response.substring(jsonStart)).optString("error", "") }
+        catch (_: Exception) { "" }
+    } else ""
+    val code = Regex("HTTP\\s+(\\d+)").find(response)?.groupValues?.getOrNull(1) ?: ""
+    val detail = when (error) {
+        "OUTPUTS_LOCKED" -> "قفل ایمنی خروجی‌های دستگاه فعال است. اپلیکیشن نمی‌تواند این قفل را دور بزند؛ تأیید سخت‌افزار، توقف اضطراری، مقاومت‌سنجی و کالیبراسیون باید در Firmware به‌صورت واقعی بررسی شوند."
+        "PHONE_MODE_NOT_ACTIVE" -> "Phone Mode روی دستگاه فعال نیست. کلید OK را ۱۰ ثانیه نگه دار و دوباره وضعیت اتصال را بررسی کن."
+        "PHONE_MODE_OR_HEARTBEAT_REQUIRED" -> "حالت تلفن یا Heartbeat معتبر نیست. اتصال را دوباره بررسی کن."
+        "PHONE_TIMEOUT" -> "Heartbeat قطع شده است؛ برای ایمنی اجرای دستگاه متوقف شده است."
+        "DEVICE_BUSY" -> "دستگاه در حال اجرای برنامه دیگری است. ابتدا آن را متوقف کن."
+        "PROGRAM_HEADER" -> "سرآیند برنامه یا تعداد مراحل نامعتبر است."
+        "STAGE_PARSE" -> "ساختار یکی از مراحل با قالب مورد انتظار Firmware سازگار نیست."
+        "SCHEMA_VERSION" -> "نسخه قالب برنامه با Firmware سازگار نیست."
+        "STAGE_COUNT" -> "تعداد مراحل برنامه معتبر نیست."
+        "STAGE_DURATION" -> "مدت یکی از مراحل خارج از محدوده مجاز Firmware است."
+        "PROGRAM_DURATION" -> "مدت کل برنامه از حد مجاز Firmware بیشتر است."
+        "PUMP_PWM" -> "درصد پمپ خارج از محدوده مجاز است."
+        "PUMP_STAGE_FORMAT" -> "پارامترهای مرحله پمپ با قالب Firmware سازگار نیست."
+        "RPM_RANGE" -> "مقدار RPM یکی از مراحل معتبر نیست."
+        "PULSE_RANGE" -> "عرض پالس یکی از مراحل معتبر نیست."
+        "INJECTOR_MASK" -> "انتخاب انژکتورها در یکی از مراحل معتبر نیست."
+        "PULSE_COUNT" -> "تعداد پالس یکی از مراحل معتبر نیست."
+        "PULSE_COUNT_EXCEEDS_STAGE_TIME" -> "تعداد پالس انتخابی در زمان آن مرحله قابل اجرا نیست."
+        "WAIT_STAGE_FORMAT" -> "پارامترهای مرحله مکث باید کاملاً صفر باشند."
+        "NVS_WRITE" -> "ذخیره برنامه در حافظه داخلی ESP32 ناموفق بود."
+        "UNKNOWN_MODE" -> "حالت انتخابی توسط Firmware پشتیبانی نمی‌شود."
+        else -> if (error.isNotBlank()) "خطای Firmware: " + error else response
+    }
+    return (if (code.isNotBlank()) "HTTP " + code + " • " else "") + detail
+}
+
+private fun parseHealth(response: String): JSONObject? {
+    val start = response.indexOf('{')
+    if (start < 0) return null
+    return try { JSONObject(response.substring(start)) } catch (_: Exception) { null }
+}
+
 private class InjectorApi {
     private val io = Executors.newSingleThreadExecutor()
     private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
@@ -460,19 +500,48 @@ private fun InjectorRoot() {
                     onStart = { mode, params ->
                         if (!connected) {
                             message = "ابتدا از زبانه دستگاه به INJECTOR-PRO وصل شو."
-                        } else if (!phoneModeEnabled) {
-                            message = "ابتدا روی دستگاه OK را ۱۰ ثانیه نگه دار و سپس اتصال را دوباره بررسی کن."
-                        } else if (mode == Mode.NORMAL) {
-                            api.uploadNormal(normalStages) { ok, response ->
-                                if (ok) api.startMode(mode, params) { startOk, startResponse ->
-                                    message = if (startOk) "فرمان شروع ارسال شد. " + startResponse
-                                              else "شروع رد شد: " + startResponse
-                                } else message = "ذخیره برنامه ناموفق بود: " + response
-                            }
                         } else {
-                            api.startMode(mode, params) { ok, response ->
-                                message = if (ok) "فرمان شروع ارسال شد. " + response
-                                          else "شروع رد شد: " + response
+                            // Always re-read device state immediately before a run. UI state can be stale.
+                            api.get("/api/health") { healthOk, healthResponse ->
+                                val health = if (healthOk) parseHealth(healthResponse) else null
+                                if (!healthOk || health == null) {
+                                    connected = false
+                                    phoneModeEnabled = false
+                                    api.stopHeartbeat()
+                                    message = "بررسی آمادگی دستگاه ناموفق بود: " + deviceErrorText(healthResponse)
+                                } else {
+                                    val smart = health.optBoolean("phone_mode", false)
+                                    val outputsReady = health.optBoolean("outputs_ready", false)
+                                    phoneModeEnabled = smart
+                                    healthText = healthResponse
+                                    if (!smart) {
+                                        api.stopHeartbeat()
+                                        message = "Phone Mode فعال نیست. کلید OK را ۱۰ ثانیه نگه دار و دوباره بررسی اتصال را بزن."
+                                    } else if (mode != Mode.LEAK && !outputsReady) {
+                                        val fault = health.optString("fault", "NONE")
+                                        api.startHeartbeat()
+                                        message = "فرمان اجرا عمداً ارسال نشد؛ خروجی‌های دستگاه قفل ایمنی هستند (outputs_ready=false، fault=" + fault + "). این قفل از Firmware می‌آید و نباید از داخل اپ دور زده شود."
+                                    } else {
+                                        api.startHeartbeat()
+                                        if (mode == Mode.NORMAL) {
+                                            api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
+                                                if (uploadOk) {
+                                                    api.startMode(mode, params) { startOk, startResponse ->
+                                                        message = if (startOk) "برنامه ذخیره شد و فرمان شروع پذیرفته شد. " + startResponse
+                                                                  else "برنامه ذخیره شد، اما شروع رد شد: " + deviceErrorText(startResponse)
+                                                    }
+                                                } else {
+                                                    message = "ارسال/ذخیره برنامه ناموفق بود: " + deviceErrorText(uploadResponse)
+                                                }
+                                            }
+                                        } else {
+                                            api.startMode(mode, params) { startOk, startResponse ->
+                                                message = if (startOk) "فرمان شروع پذیرفته شد. " + startResponse
+                                                          else "شروع رد شد: " + deviceErrorText(startResponse)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
@@ -513,7 +582,7 @@ private fun InjectorRoot() {
                         else if (!phoneModeEnabled) message = "ابتدا Phone Mode را با نگه‌داشتن OK به مدت ۱۰ ثانیه فعال کن."
                         else api.uploadNormal(normalStages) { ok, response ->
                             message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
-                                      else "ارسال ناموفق بود: " + response
+                                      else "ارسال ناموفق بود: " + deviceErrorText(response)
                         }
                     },
                     message = message
