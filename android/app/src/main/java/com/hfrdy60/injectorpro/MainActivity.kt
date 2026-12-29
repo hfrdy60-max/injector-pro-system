@@ -250,6 +250,10 @@ private fun deviceErrorText(response: String): String {
     val detail = when (error) {
         "OUTPUTS_LOCKED" -> "قفل ایمنی خروجی‌های دستگاه فعال است. اپلیکیشن نمی‌تواند این قفل را دور بزند؛ تأیید سخت‌افزار، توقف اضطراری، مقاومت‌سنجی و کالیبراسیون باید در Firmware به‌صورت واقعی بررسی شوند."
         "PHONE_MODE_NOT_ACTIVE" -> "Phone Mode روی دستگاه فعال نیست. کلید OK را ۱۰ ثانیه نگه دار و دوباره وضعیت اتصال را بررسی کن."
+        "AUTH_REQUIRED" -> "نشست امنیتی منقضی یا ایجاد نشده است. اتصال را دوباره جفت‌سازی کن."
+        "HEARTBEAT_REQUIRED" -> "Heartbeat معتبر نیست. اتصال را دوباره بررسی کن."
+        "MODE_INVALID" -> "حالت انتخابی با Firmware سازگار نیست."
+        "NVS_WRITE_FAILED" -> "ذخیره‌سازی در حافظه ESP32 ناموفق بود."
         "PHONE_MODE_OR_HEARTBEAT_REQUIRED" -> "حالت تلفن یا Heartbeat معتبر نیست. اتصال را دوباره بررسی کن."
         "PHONE_TIMEOUT" -> "Heartbeat قطع شده است؛ برای ایمنی اجرای دستگاه متوقف شده است."
         "DEVICE_BUSY" -> "دستگاه در حال اجرای برنامه دیگری است. ابتدا آن را متوقف کن."
@@ -286,6 +290,30 @@ private class InjectorApi {
     private val main = Handler(Looper.getMainLooper())
     @Volatile var baseUrl: String = "http://192.168.4.1"
     private var heartbeatTask: ScheduledFuture<*>? = null
+    @Volatile private var sessionToken: String? = null
+
+    fun clearSession() {
+        sessionToken = null
+        stopHeartbeat()
+    }
+
+    fun ensurePaired(callback: (Boolean, String) -> Unit) {
+        if (!sessionToken.isNullOrBlank()) {
+            callback(true, "نشست امنیتی فعال است.")
+            return
+        }
+        request("POST", "/api/pair", emptyMap(), false) { ok, response ->
+            val json = parseHealth(response)
+            val token = if (ok) json?.optString("token", "")?.trim().orEmpty() else ""
+            if (token.isNotBlank()) {
+                sessionToken = token
+                callback(true, "جفت‌سازی دستگاه انجام شد.")
+            } else {
+                sessionToken = null
+                callback(false, deviceErrorText(response))
+            }
+        }
+    }
 
     fun get(path: String, callback: (Boolean, String) -> Unit) =
         request("GET", path, emptyMap(), callback = callback)
@@ -297,6 +325,7 @@ private class InjectorApi {
         method: String,
         path: String,
         values: Map<String, String>,
+        includeToken: Boolean = true,
         callback: (Boolean, String) -> Unit
     ) {
         io.execute {
@@ -308,6 +337,11 @@ private class InjectorApi {
                     readTimeout = 2200
                     useCaches = false
                     setRequestProperty("Accept", "application/json")
+                    if (includeToken && path != "/api/stop") {
+                        sessionToken?.takeIf { it.isNotBlank() }?.let {
+                            setRequestProperty("X-Token", it)
+                        }
+                    }
                     if (method == "POST") {
                         doOutput = true
                         setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -320,6 +354,7 @@ private class InjectorApi {
                 val code = connection.responseCode
                 val stream = if (code in 200..299) connection.inputStream else connection.errorStream
                 val response = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                if (code == 401) sessionToken = null
                 main.post { callback(code in 200..299, "HTTP " + code + "  " + response) }
             } catch (e: Exception) {
                 val detail = e.message ?: "خطای شبکه"
@@ -333,7 +368,7 @@ private class InjectorApi {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     fun startHeartbeat() {
-        if (heartbeatTask != null) return
+        if (heartbeatTask != null || sessionToken.isNullOrBlank()) return
         heartbeatTask = heartbeatExecutor.scheduleAtFixedRate({
             requestRaw("/api/heartbeat")
         }, 0, 1, TimeUnit.SECONDS)
@@ -353,9 +388,14 @@ private class InjectorApi {
                 readTimeout = 1000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                sessionToken?.takeIf { it.isNotBlank() }?.let { setRequestProperty("X-Token", it) }
                 outputStream.use { it.write(ByteArray(0)) }
             }
-            connection.responseCode
+            val code = connection.responseCode
+            if (code == 401) {
+                sessionToken = null
+                stopHeartbeat()
+            }
         } catch (_: Exception) {
             // The ESP32 must stop outputs itself if heartbeats disappear.
         } finally {
@@ -364,25 +404,39 @@ private class InjectorApi {
     }
 
     fun uploadNormal(stages: List<UiStage>, callback: (Boolean, String) -> Unit) {
+        if (stages.any { it.type == 1 }) {
+            callback(false, "این Firmware مرحله مستقل «فقط پمپ» را در قالب برنامه پشتیبانی نمی‌کند. برای جلوگیری از تبدیل بی‌صدای برنامه، ارسال متوقف شد.")
+            return
+        }
+        if (stages.map { it.pumpPct }.distinct().size > 1) {
+            callback(false, "این Firmware درصد پمپ جداگانه برای هر مرحله را ذخیره نمی‌کند. همه مراحل باید درصد پمپ یکسان داشته باشند.")
+            return
+        }
         val values = linkedMapOf(
-            "schema_version" to "2",
+            "schema_version" to "3",
             "version" to "1",
             "program_id" to "0",
             "stage_count" to stages.size.toString()
         )
         stages.forEachIndexed { index, stage ->
-            val rpm = if (stage.type == 2) stage.rpm else 0
-            val pulse = if (stage.type == 2) stage.pulseUs else 0
-            val mask = if (stage.type == 2) stage.mask else 0
-            val pump = if (stage.type == 3) 0 else stage.pumpPct
+            val isInject = stage.type == 2
+            val type = if (isInject) 2 else 3
+            val rpm = if (isInject) stage.rpm else 0
+            val pulse = if (isInject) stage.pulseUs else 0
+            val mask = if (isInject) stage.mask else 0
+            val count = if (isInject) stage.pulseCount else 0
             values["stage" + index] =
-                stage.type.toString() + "," + rpm + "," + pulse + "," +
-                (stage.seconds * 1000) + "," + mask + "," + pump + "," + stage.pulseCount
+                type.toString() + "," + rpm + "," + pulse + "," +
+                (stage.seconds * 1000) + "," + mask + "," + count
         }
         post("/api/program", values, callback)
     }
 
     fun startMode(mode: Mode, params: Map<String, String>, callback: (Boolean, String) -> Unit) {
+        if (sessionToken.isNullOrBlank()) {
+            callback(false, "نشست امنیتی ایجاد نشده است؛ ابتدا دستگاه را جفت‌سازی کن.")
+            return
+        }
         post("/api/heartbeat", emptyMap()) { hbOk, hbMessage ->
             if (!hbOk) callback(false, hbMessage)
             else post("/api/start", params + ("mode" to mode.key), callback)
@@ -395,7 +449,7 @@ private class InjectorApi {
     }
 
     fun close() {
-        stopHeartbeat()
+        clearSession()
         io.shutdownNow()
         heartbeatExecutor.shutdownNow()
     }
