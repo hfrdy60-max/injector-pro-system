@@ -66,8 +66,7 @@ private enum class Mode(val key: String, val title: String, val description: Str
 private fun defaultNormalStages(): List<UiStage> {
     val rpm = listOf(800, 1500, 2500, 3500, 4500, 3000, 2000, 1200, 4000, 2800, 1800, 1000)
     val pulse = listOf(2500, 3000, 3800, 4600, 5400, 4200, 3400, 2800, 5000, 4000, 3200, 2600)
-    return listOf(UiStage(0, 0, 10, 50, 0, 1)) +
-        rpm.indices.map { UiStage(rpm[it], pulse[it], 20, type = 2) }
+    return rpm.indices.map { UiStage(rpm[it], pulse[it], 20, pumpPct = 50, type = 2) }
 }
 
 private fun loadStages(context: android.content.Context): List<UiStage> {
@@ -439,7 +438,20 @@ private class InjectorApi {
         }
         post("/api/heartbeat", emptyMap()) { hbOk, hbMessage ->
             if (!hbOk) callback(false, hbMessage)
-            else post("/api/start", params + ("mode" to mode.key), callback)
+            else post("/api/start", params + ("mode" to mode.key)) { startOk, startMessage ->
+                val pumpValue = params["pump_pct"] ?: params["pump_pwm"]
+                if (!startOk || pumpValue == null) {
+                    callback(startOk, startMessage)
+                } else {
+                    post("/api/pump", mapOf("pct" to pumpValue)) { pumpOk, pumpMessage ->
+                        if (pumpOk) callback(true, startMessage + " پمپ: " + pumpValue + "%")
+                        else {
+                            stop { _, _ -> }
+                            callback(false, "شروع پذیرفته شد اما تنظیم پمپ ناموفق بود؛ فرمان توقف اضطراری ارسال شد. " + deviceErrorText(pumpMessage))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -584,7 +596,7 @@ private fun InjectorRoot() {
                                                 if (mode == Mode.NORMAL) {
                                                     api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
                                                         if (uploadOk) {
-                                                            api.startMode(mode, params) { startOk, startResponse ->
+                                                            api.startMode(mode, params + ("pump_pct" to normalStages.firstOrNull()?.pumpPct.toString())) { startOk, startResponse ->
                                                                 message = if (startOk) "برنامه ذخیره شد و فرمان شروع پذیرفته شد. " + startResponse
                                                                           else "برنامه ذخیره شد، اما شروع رد شد: " + deviceErrorText(startResponse)
                                                             }
@@ -661,7 +673,7 @@ private fun InjectorRoot() {
                     status = healthText,
                     message = message,
                     onConnect = {
-                        api.stopHeartbeat()
+                        api.clearSession()
                         api.baseUrl = "http://" + deviceIp.trim()
                         api.get("/api/health") { ok, response ->
                             connected = ok
