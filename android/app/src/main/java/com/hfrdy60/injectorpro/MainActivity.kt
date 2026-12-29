@@ -596,7 +596,7 @@ private fun InjectorRoot() {
                                                 if (mode == Mode.NORMAL) {
                                                     api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
                                                         if (uploadOk) {
-                                                            api.startMode(mode, params + ("pump_pct" to normalStages.firstOrNull()?.pumpPct.toString())) { startOk, startResponse ->
+                                                            api.startMode(mode, params + ("pump_pct" to (normalStages.firstOrNull()?.pumpPct ?: 50).toString())) { startOk, startResponse ->
                                                                 message = if (startOk) "برنامه ذخیره شد و فرمان شروع پذیرفته شد. " + startResponse
                                                                           else "برنامه ذخیره شد، اما شروع رد شد: " + deviceErrorText(startResponse)
                                                             }
@@ -780,7 +780,7 @@ private fun ModeScreen(
         Text(mode.description, style = MaterialTheme.typography.titleMedium)
         when (mode) {
             Mode.NORMAL -> {
-                Text("پروفایل اولیه: فاز آماده‌سازی ۱۰ ثانیه + ۱۲ مرحله شستشو، هر مرحله ۲۰ ثانیه.")
+                Text("پروفایل اولیه: ۱۲ مرحله شستشو، هر مرحله ۲۰ ثانیه.")
                 Text("دور و عرض پالس هر مرحله از منوی «برنامه‌ساز» قابل تغییر است.")
                 Button(onClick = { onStart(mode, emptyMap()) }, modifier = Modifier.fillMaxWidth()) {
                     Text("شروع شستشوی معمولی")
