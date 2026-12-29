@@ -288,10 +288,10 @@ private class InjectorApi {
     private var heartbeatTask: ScheduledFuture<*>? = null
 
     fun get(path: String, callback: (Boolean, String) -> Unit) =
-        request("GET", path, emptyMap(), callback)
+        request("GET", path, emptyMap(), callback = callback)
 
     fun post(path: String, values: Map<String, String>, callback: (Boolean, String) -> Unit) =
-        request("POST", path, values, callback)
+        request("POST", path, values, callback = callback)
 
     private fun request(
         method: String,
@@ -515,29 +515,35 @@ private fun InjectorRoot() {
                                     phoneModeEnabled = smart
                                     healthText = healthResponse
                                     if (!smart) {
-                                        api.stopHeartbeat()
+                                        api.clearSession()
                                         message = "Phone Mode فعال نیست. کلید OK را ۱۰ ثانیه نگه دار و دوباره بررسی اتصال را بزن."
                                     } else if (mode != Mode.LEAK && !outputsReady) {
                                         val fault = health.optString("fault", "NONE")
                                         api.startHeartbeat()
                                         message = "فرمان اجرا عمداً ارسال نشد؛ خروجی‌های دستگاه قفل ایمنی هستند (outputs_ready=false، fault=" + fault + "). این قفل از Firmware می‌آید و نباید از داخل اپ دور زده شود."
                                     } else {
-                                        api.startHeartbeat()
-                                        if (mode == Mode.NORMAL) {
-                                            api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
-                                                if (uploadOk) {
-                                                    api.startMode(mode, params) { startOk, startResponse ->
-                                                        message = if (startOk) "برنامه ذخیره شد و فرمان شروع پذیرفته شد. " + startResponse
-                                                                  else "برنامه ذخیره شد، اما شروع رد شد: " + deviceErrorText(startResponse)
+                                        api.ensurePaired { pairOk, pairMessage ->
+                                            if (!pairOk) {
+                                                message = "جفت‌سازی امنیتی ناموفق بود: " + pairMessage
+                                            } else {
+                                                api.startHeartbeat()
+                                                if (mode == Mode.NORMAL) {
+                                                    api.uploadNormal(normalStages) { uploadOk, uploadResponse ->
+                                                        if (uploadOk) {
+                                                            api.startMode(mode, params) { startOk, startResponse ->
+                                                                message = if (startOk) "برنامه ذخیره شد و فرمان شروع پذیرفته شد. " + startResponse
+                                                                          else "برنامه ذخیره شد، اما شروع رد شد: " + deviceErrorText(startResponse)
+                                                            }
+                                                        } else {
+                                                            message = "ارسال/ذخیره برنامه ناموفق بود: " + deviceErrorText(uploadResponse)
+                                                        }
                                                     }
                                                 } else {
-                                                    message = "ارسال/ذخیره برنامه ناموفق بود: " + deviceErrorText(uploadResponse)
+                                                    api.startMode(mode, params) { startOk, startResponse ->
+                                                        message = if (startOk) "فرمان شروع پذیرفته شد. " + startResponse
+                                                                  else "شروع رد شد: " + deviceErrorText(startResponse)
+                                                    }
                                                 }
-                                            }
-                                        } else {
-                                            api.startMode(mode, params) { startOk, startResponse ->
-                                                message = if (startOk) "فرمان شروع پذیرفته شد. " + startResponse
-                                                          else "شروع رد شد: " + deviceErrorText(startResponse)
                                             }
                                         }
                                     }
@@ -580,9 +586,15 @@ private fun InjectorRoot() {
                     onUpload = {
                         if (!connected) message = "ابتدا دستگاه را متصل کن."
                         else if (!phoneModeEnabled) message = "ابتدا Phone Mode را با نگه‌داشتن OK به مدت ۱۰ ثانیه فعال کن."
-                        else api.uploadNormal(normalStages) { ok, response ->
-                            message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
-                                      else "ارسال ناموفق بود: " + deviceErrorText(response)
+                        else api.ensurePaired { pairOk, pairMessage ->
+                            if (!pairOk) message = "جفت‌سازی امنیتی ناموفق بود: " + pairMessage
+                            else {
+                                api.startHeartbeat()
+                                api.uploadNormal(normalStages) { ok, response ->
+                                    message = if (ok) "برنامه به ESP32 ارسال و ذخیره شد. " + response
+                                              else "ارسال ناموفق بود: " + deviceErrorText(response)
+                                }
+                            }
                         }
                     },
                     message = message
@@ -613,11 +625,21 @@ private fun InjectorRoot() {
                                 smartEnabled -> "دستگاه شناسایی شد؛ Phone Mode فعال است."
                                 else -> "دستگاه شناسایی شد؛ OK را ۱۰ ثانیه روی دستگاه نگه دار و دوباره بررسی اتصال را بزن."
                             }
-                            if (smartEnabled) api.startHeartbeat() else api.stopHeartbeat()
+                            if (smartEnabled) {
+                                api.clearSession()
+                                api.ensurePaired { pairOk, pairMessage ->
+                                    if (pairOk) {
+                                        api.startHeartbeat()
+                                        message = "دستگاه شناسایی و نشست امنیتی برقرار شد."
+                                    } else {
+                                        message = "دستگاه شناسایی شد، اما جفت‌سازی ناموفق بود: " + pairMessage
+                                    }
+                                }
+                            } else api.clearSession()
                         }
                     },
                     onDisconnect = {
-                        api.stopHeartbeat()
+                        api.clearSession()
                         connected = false
                         phoneModeEnabled = false
                         message = "Heartbeat متوقف شد. در حالت Smart خروجی باید پس از timeout خاموش شود."
